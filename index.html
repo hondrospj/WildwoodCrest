@@ -2603,7 +2603,7 @@ a.brand *{
   <div style="height:14px"></div>
 <div class="card">
     <div class="hrow paneControlHeader obsHeaderControls">
-      <h2>Observations (USGS) & Predictions (NOAA)</h2>
+      <h2>Observations (USGS) & Predictions (<span id="forecastProvider">Loading…</span>)</h2>
       <div class="paneToggleGroup">
         <button class="btn predictionToggle" id="tsAnnualForecastToggle" type="button" aria-pressed="false">
           <span class="predictionToggleTrack" aria-hidden="true"><span class="predictionToggleKnob"></span></span>
@@ -3888,6 +3888,67 @@ async function fetchFirstOkJson(urls){
     if(attempt < attempts) await new Promise(resolve => setTimeout(resolve, 350));
   }
   throw new Error("PETSS JSON not found. Tried: " + errs.join(" | "));
+}
+
+const DASHBOARD_V41_STATION = {"agency": "USGS", "gauge": "01411390", "key": "8535901", "petssKey": "8535901", "feedMllwOffset": 2.77, "provider": "ShorelySafe V41 \u00b7 Cape May Harbor gauge"};
+const SHARED_V41_URL = 'https://hondrospj.github.io/statewide-service/data/v41_forecasts_mllw.json';
+const SHARED_PETSS_URL = 'https://hondrospj.github.io/statewide-service/data/petss_forecasts_all_mllw.json';
+const FORECAST_HOUR_MS = 3600000;
+
+async function readSharedForecast(url) {
+  const response = await fetchWithTimeout(`${url}?v=${Date.now()}`, {cache:'no-store'}, 8000);
+  if (!response.ok) throw new Error(`Shared forecast returned HTTP ${response.status}`);
+  return response.json();
+}
+
+function parseSharedV41(feed, now = Date.now()) {
+  const spec = DASHBOARD_V41_STATION;
+  const station = feed?.stations?.[spec.key];
+  const issue = Date.parse(station?.model_time_utc);
+  if (feed?.schema_version !== 1 || feed.source !== 'ShorelySafe v41' || feed.model_version !== 'v41' ||
+      feed.forecast_statistic !== 'ensemble_mean' || feed.datum !== 'MLLW' || feed.units !== 'ft' ||
+      station?.station_id !== spec.key || station.gauge_agency !== spec.agency || station.gauge_id !== spec.gauge ||
+      station.datum !== 'MLLW' || station.physical_paths !== 103 || issue !== Date.parse(feed.model_time_utc) ||
+      !Number.isFinite(issue) || issue % (6 * FORECAST_HOUR_MS) !== 0 || issue > now || now - issue > 24 * FORECAST_HOUR_MS ||
+      !Array.isArray(station.points) || station.points.length < 72 || station.points.length !== station.forecast_hours) {
+    throw new Error('Shared V41 forecast failed its station, datum, or issue checks');
+  }
+  const datumAdjustment = -OFFSET_FROM_MLLW.NAVD88 - spec.feedMllwOffset;
+  const points = station.points.map((row, index) => {
+    const {t, fcst, source_twl10p:low, source_twl90p:high} = row;
+    const values = [fcst, low, high];
+    if (Date.parse(t) !== issue + (index + 1) * FORECAST_HOUR_MS ||
+        !values.every(value => Number.isFinite(value) && Math.abs(value) < 50) || low > high) {
+      throw new Error('Invalid V41 forecast row');
+    }
+    const [ft, minFt, maxFt] = values.map(value => value + datumAdjustment);
+    return {t, ft, minFt, maxFt};
+  });
+  if (Date.parse(points.at(-1).t) !== Date.parse(station.through_utc) ||
+      Date.parse(points.at(-1).t) < now + 72 * FORECAST_HOUR_MS) throw new Error('Shared V41 forecast is incomplete');
+  return {points, issuedTime:new Date(issue).toISOString(), provider:spec.provider};
+}
+
+async function fetchSharedStationForecast() {
+  try {
+    return parseSharedV41(await readSharedForecast(SHARED_V41_URL));
+  } catch (error) {
+    console.warn('Shared V41 forecast unavailable:', error.message);
+  }
+  const feed = await readSharedForecast(SHARED_PETSS_URL);
+  const issuedTime = feed?.model_time_utc;
+  const age = Date.now() - Date.parse(issuedTime);
+  const rows = feed?.stations?.[DASHBOARD_V41_STATION.petssKey]?.points;
+  if (feed?.forecast_statistic !== 'ensemble_mean' || feed.value_column !== 'TWL' || feed.datum !== 'MLLW' ||
+      !(age >= 0 && age <= 24 * FORECAST_HOUR_MS) || !Array.isArray(rows)) {
+    throw new Error('No current V41 or NOAA PETSS forecast');
+  }
+  const points = rows.filter(row => Number.isFinite(row.fcst) && Number.isFinite(Date.parse(row.t)))
+    .map(row => ({t:row.t, ft:row.fcst, minFt:row.fcst, maxFt:row.fcst}));
+  if (!(Date.parse(points.at(-1)?.t) >= Date.now() + 72 * FORECAST_HOUR_MS)) {
+    throw new Error('No current V41 or NOAA PETSS forecast');
+  }
+  return {points, issuedTime, provider:'NOAA PETSS fallback'};
 }
 
 async function fetchPETSSForecast_MLLW(){
@@ -8617,7 +8678,8 @@ async function updateTimeseries(){
   }
 
   try{
-    const { points, issuedTime } = await fetchPETSSForecast_MLLW();
+    const { points, issuedTime, provider } = await fetchSharedStationForecast();
+    document.getElementById("forecastProvider").textContent = provider;
     STATE.pred72MllwRaw = points || [];
     STATE.pred72Mllw = points || [];
 
@@ -8629,6 +8691,8 @@ async function updateTimeseries(){
     STATE.pred72MllwRaw = [];
 
     STATE.petssError = e?.message || "Forecast unavailable";
+    STATE.petssIssuedTime = null;
+    document.getElementById("forecastProvider").textContent = "Forecast unavailable";
   }
 
   updateTsChartFromState();
@@ -9805,7 +9869,7 @@ setInterval(async ()=>{
     {
       title:()=>"Follow observations and predictions",
       needle:"Observations (",
-      body:()=>`<p>The solid line is measured by ${observationAgency()} at ${stationName()}. Turn <strong>Forecast</strong> on for NOAA/PETSS guidance, and hover or tap for exact times and levels.</p>`
+      body:()=>`<p>The solid line is measured by ${observationAgency()} at ${stationName()}. Turn <strong>Forecast</strong> on for the forecast shown in this panel, and hover or tap for exact times and levels.</p>`
     },
     {
       title:()=>"See when flooding happens within a year",
