@@ -8655,7 +8655,7 @@ async function updateLiveAndAnnualCounts(){
 
 
 
-async function updateTimeseries(){
+async function updateTimeseriesObservations(){
   const end = new Date();
   const start = new Date(end.getTime() - 24*3600*1000);
 
@@ -8675,6 +8675,11 @@ async function updateTimeseries(){
     STATE.obs24Navd = cached || [];
     STATE.obs24CachedHighs = !!(cached && cached.isCachedHighTideFallback && cached.length);
   }
+
+  updateTsChartFromState();
+}
+
+async function updateTimeseriesForecast(){
 
   try{
     const { points, issuedTime, provider } = await fetchSharedStationForecast();
@@ -8696,6 +8701,10 @@ async function updateTimeseries(){
 
   updateTsChartFromState();
   updateFloodOutlook48();
+}
+
+function updateTimeseries(){
+  return Promise.all([updateTimeseriesForecast(), updateTimeseriesObservations()]);
 }
 
 
@@ -9308,6 +9317,7 @@ async function boot(){
 
 
 const alertTask = updateAlerts().catch(e => console.warn("Alerts init failed:", e));
+const forecastTask = updateTimeseriesForecast().catch(e => console.warn("Forecast init failed:", e));
 
 
  
@@ -9334,7 +9344,8 @@ if (hist[0].status === "rejected") {
   }
 
   
-  const timeseriesTask = updateTimeseries().catch(e => console.warn("Timeseries init failed:", e));
+  const timeseriesTask = updateTimeseriesObservations().catch(e => console.warn("Timeseries init failed:", e));
+  void forecastTask;
   void alertTask;
   void seaLevelTask;
   void timeseriesTask;
