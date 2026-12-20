@@ -1,96 +1,43 @@
-
-
-name: Update PETSS Forecast
+name: Refresh Wildwood Crest dashboard data
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - tools/update_petss_forecast.js
-      - .github/workflows/update_petss_forecast.yml
   schedule:
-    # Every 3 hours (UTC)
-    - cron: "15 */3 * * *"
+    - cron: "43 2,8,14,20 * * *"
 
 permissions:
   contents: write
   pages: write
-  id-token: write
 
 concurrency:
   group: wildwoodcrest-data-update
   cancel-in-progress: false
 
 jobs:
-  update-petss:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  refresh:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: "20"
-
-      - name: Verify issued NOAA ensemble mean selection
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Verify NOAA mean selection
         run: node --test tests/petss-exceedance.test.js tests/petss-mean-reader.test.cjs
-
-      - name: Run PETSS forecast updater
+      - name: Refresh the Cape May Harbor peaks and local NOAA backup
         env:
-          PETSS_STID: "8535901"   # station
-          PETSS_DATUM: "MLLW"     # metadata only
+          PETSS_STID: "8535901"
+          PETSS_DATUM: "MLLW"
         run: |
           set -euo pipefail
-          echo "Running PETSS forecast script…"
-          echo "STID=$PETSS_STID"
-          echo "DATUM=$PETSS_DATUM"
-          node -v
-          pwd
+          node tools/update_peaks_navd88.js || { sleep 15 && node tools/update_peaks_navd88.js; }
           node tools/update_petss_forecast.js
-
-      - name: Validate forecast and dashboard contracts
-        run: node tools/test_dashboard.cjs
-
-      - name: Commit & push if changed
-        id: forecast_commit
-        run: |
-          set -euo pipefail
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Commit only the forecast products (+ debug header snapshot, optional)
-          git add data/petss_forecast.csv data/petss_forecast.json data/petss_meta.json data/petss_station_debug.txt || true
-
-          if git diff --cached --quiet; then
-            echo "No changes to commit."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git commit -m "Update PETSS forecast"
-          git pull --rebase --autostash origin main
-          git push
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Configure Pages
-        if: steps.forecast_commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
-        uses: actions/configure-pages@v6
-
-      - name: Upload Pages artifact
-        if: steps.forecast_commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: .
-
-      - name: Deploy Pages
-        id: deployment
-        if: steps.forecast_commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
-        uses: actions/deploy-pages@v5
+          node tools/test_dashboard.cjs
+      - name: Publish data only and verify GitHub Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/publish_dashboard_data.py --publish
