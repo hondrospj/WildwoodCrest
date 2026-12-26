@@ -1,10 +1,10 @@
+import {checkForecastInput} from './forecast-input.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
 import vm from 'node:vm';
 
 const requested=process.argv[2];
-const sourcePath=requested || ['index.html','site/flooddashboard/index.html'].find(p=>fs.existsSync(p)&&fs.readFileSync(p,'utf8').includes('function normalizePetssJsonToPoints'));
+const sourcePath=requested || new URL('../index.html',import.meta.url);
 const source=fs.readFileSync(sourcePath,'utf8');
 function extract(name){
   const matches=[...source.matchAll(new RegExp('(?:async\\s+)?function\\s+'+name+'\\s*\\(','g'))];
@@ -21,7 +21,7 @@ let checks=0;
 function check(name,fn){fn();checks++;}
 const node=()=>({textContent:'',value:'',style:{}});
 const state={lastNavd:{t:'2026-10-19T12:00:00Z',ft:2},todayNavd:[{t:'2026-10-19T12:00:00Z',ft:2}]};
-const context={console,URL,Date,AbortController,setTimeout,clearTimeout,STATE:state,liveFeedLabel:()=> 'NOAA',
+const context={DOY_CACHE:null,console,URL,Date,AbortController,setTimeout,clearTimeout,STATE:state,liveFeedLabel:()=> 'NOAA',
   classifyByNavd:()=>({short:'minor',color:'yellow',glow:'gold'}),fmtESTFull:t=>t,fmtESTTime:t=>t,
   hoursSinceISO:()=>0,lastPill:node(),stageTextEl:node(),stageDotEl:node(),setStage:()=>{context.stageTextEl.textContent='FRESH';},
   DATUMS:['MLLW','NAVD88'],THRESH:{MLLW:{minorLow:6},NAVD88:{minorLow:4}},
@@ -33,7 +33,7 @@ const context={console,URL,Date,AbortController,setTimeout,clearTimeout,STATE:st
   yyyymmddUTC:d=>d.toISOString().slice(0,10).replaceAll('-',''),startFromPeriod:()=> '2026-10-19T00:00:00Z',isoFromNOAAPoint:t=>String(t||'').replace(' ','T')+':00Z'};
 for(const fn of ['refreshDOYFromHistory','updateUnitsAndBadges','applyFilter','updateMonthAveragesFromHistory','renderAnnual','setCurrentNumberColorByNavd','updateTsChartFromState','updateFloodOutlook48'])context[fn]=()=>{};
 vm.createContext(context);
-for(const name of ['dashboardGaugeNumber','dashboardNoaaTimeIsValid','renderLiveReadingStatus','extractWaterLevelSeries_NAVD88','fetchNOAAObservedSeries','normalizePetssJsonToPoints','setDatum'])vm.runInContext(extract(name),context);
+for(const name of ['dashboardGaugeNumber','dashboardNoaaTimeIsValid','renderLiveReadingStatus','extractWaterLevelSeries_NAVD88','fetchNOAAObservedSeries','setDatum'])vm.runInContext(extract(name),context);
 
 for(const value of [null,undefined,'','  ',true,false,{},[],NaN,Infinity,-Infinity,'not a number']){
   check('reject invalid gauge scalar',()=>assert(Number.isNaN(context.dashboardGaugeNumber(value))));
@@ -52,7 +52,12 @@ const noaa=[{t:'2026-10-19 00:00',v:''},{t:'2026-10-19 00:06',v:null},{t:'2026-1
 context.fetch=async()=>({ok:true,json:async()=>({data:noaa})});
 const observed=await context.fetchNOAAObservedSeries({startISO:'2026-10-19T00:00:00Z',endISO:'2026-10-19T01:00:00Z'});
 check('actual NOAA reader excludes blanks, nulls, booleans and invalid times',()=>assert.deepEqual(Array.from(observed,p=>p.ft),[0,-1.25,2.75]));
+if(source.includes('const V41_FORECAST_PROVIDER =')){
+  checkForecastInput(source,check);
+}else{
+  vm.runInContext(extract('normalizePetssJsonToPoints'),context);
 check('PETSS issued mean values unchanged',()=>assert.deepEqual(Array.from(context.normalizePetssJsonToPoints({points:[{t:'2026-10-19T00:00:00Z',source_twl_mean:0,twl:9},{t:'2026-10-19T01:00:00Z',source_twl_mean:2.75,twl:9}]}),p=>p.ft),[0,2.75]));
+}
 state.lastObservationIsCachedHighTide=true;context.setDatum('NAVD88');
 check('cached label survives datum change',()=>assert.match(context.stageTextEl.textContent,/CACHED HIGH/));
 check('cached high tides do not claim a daily minimum',()=>assert.equal(context.dayMinFtEl.textContent,'—'));
