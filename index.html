@@ -998,6 +998,10 @@ thead th{
     .foot{margin-top:10px;color:var(--muted);font-size:12.5px;line-height:1.25;text-align:center}
 
     .filterRow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+    .annualYearPicker{display:none}
+    @media (max-width:640px), (pointer:coarse){
+      .annualYearPicker:not([hidden]){display:block;min-height:44px;max-width:100%;margin:8px auto;font-size:16px}
+    }
     .annualControls{
       display:flex;
       flex-wrap:wrap;
@@ -2749,6 +2753,7 @@ a.brand *{
       </div>
 
       <div class="chartWrap"><canvas id="annualChart"></canvas></div>
+      <select id="annualYearPicker" class="input annualYearPicker" aria-label="Flood count by year" hidden></select>
       <div class="annualControls" aria-label="Annual prediction scenarios">
         <div class="scenarioKey" id="annualScenarioKey"></div>
       </div>
@@ -2822,8 +2827,8 @@ a.brand *{
 
     <div class="accBody">
       <div class="filterRow historicControls">
-        <input class="input" id="minElev" type="number" step="0.01" placeholder="Min (ft)" />
-        <input class="input" id="maxElev" type="number" step="0.01" placeholder="Max (ft)" />
+        <input class="input" id="minElev" type="number" step="any" placeholder="Min (ft)" />
+        <input class="input" id="maxElev" type="number" step="any" placeholder="Max (ft)" />
         <input class="input" id="fromDate" type="date" autocomplete="off" />
         <input class="input" id="toDate" type="date" autocomplete="off" />
         <select id="sortMode">
@@ -2921,8 +2926,9 @@ function datumToMllw(ft, datum){
   return ft - (OFFSET_FROM_MLLW[datum] ?? 0);
 }
 function datumToDatum(ft, fromDatum, toDatum){
-  const mllw = datumToMllw(ft, fromDatum);
-  return mllwToDatum(mllw, toDatum);
+  if(!Number.isFinite(ft)) return NaN;
+  if(fromDatum === toDatum) return ft;
+  return ft + ((OFFSET_FROM_MLLW[toDatum] ?? 0) - (OFFSET_FROM_MLLW[fromDatum] ?? 0));
 }
     
 function mllwToNavd(mllwFt){
@@ -3463,9 +3469,9 @@ function fetchWithTimeout(resource, options={}, timeoutMs=8000){
 
 function classifyByNavd(navdFt){
   const T = THRESH.NAVD88;
-  if(navdFt>=T.majorLow) return {label:"MAJOR FLOODING", color:"var(--major)", glow:"rgba(167,139,250,.22)", short:"Major"};
-  if(navdFt>=T.moderateLow) return {label:"MODERATE FLOODING", color:"var(--moderate)", glow:"rgba(251,113,133,.22)", short:"Moderate"};
-  if(navdFt>=T.minorLow) return {label:"MINOR FLOODING", color:"var(--minor)", glow:"rgba(251,191,36,.22)", short:"Minor"};
+  if(compareFeet(navdFt,T.majorLow)>=0) return {label:"MAJOR FLOODING", color:"var(--major)", glow:"rgba(167,139,250,.22)", short:"Major"};
+  if(compareFeet(navdFt,T.moderateLow)>=0) return {label:"MODERATE FLOODING", color:"var(--moderate)", glow:"rgba(251,113,133,.22)", short:"Moderate"};
+  if(compareFeet(navdFt,T.minorLow)>=0) return {label:"MINOR FLOODING", color:"var(--minor)", glow:"rgba(251,191,36,.22)", short:"Minor"};
   return {label:"NO FLOODING", color:"var(--ok)", glow:"rgba(45,212,191,.18)", short:"Below"};
 }
 function stageTagByNavd(navdFt){
@@ -3551,10 +3557,29 @@ function minPoint(arr){ return arr.reduce((a,b)=>b.ft<a.ft?b:a, arr[0]); }
 
 function stageNameFromDisplayFt(ft){
   const T = THRESH[DISPLAY_DATUM];
-  if(ft >= T.majorLow) return "Major";
-  if(ft >= T.moderateLow) return "Moderate";
-  if(ft >= T.minorLow) return "Minor";
+  if(compareFeet(ft,T.majorLow) >= 0) return "Major";
+  if(compareFeet(ft,T.moderateLow) >= 0) return "Moderate";
+  if(compareFeet(ft,T.minorLow) >= 0) return "Minor";
   return "Below";
+}
+
+function compareFeet(value, reference){
+  if(!Number.isFinite(value) || !Number.isFinite(reference)) return NaN;
+  // Cover floating-point conversion error, preserving measured precision.
+  const tolerance = 8 * Number.EPSILON * Math.max(1, Math.abs(value), Math.abs(reference));
+  const difference = value - reference;
+  return Math.abs(difference) <= tolerance ? 0 : difference < 0 ? -1 : 1;
+}
+
+const fmtOutlookTime = new Intl.DateTimeFormat("en-US",{
+  timeZone:"America/New_York", hour:"numeric", minute:"2-digit", timeZoneName:"short"
+});
+
+function formatFloodWindow(startMs, endMs){
+  const startDay = fmtNiceDate(isoFromMs(startMs));
+  const endDay = fmtNiceDate(isoFromMs(endMs));
+  const prefix = startDay === endDay ? "" : endDay + " · ";
+  return startDay + " · " + fmtOutlookTime.format(startMs) + " → " + prefix + fmtOutlookTime.format(endMs);
 }
 
 function stageColorVar(stage){
@@ -3588,8 +3613,8 @@ function splitIntervalByFloodThresholds(tA, tB, ftA, ftB){
   const cuts = [tA, tB];
 
   for(const th of thresholds){
-    const dA = ftA - th;
-    const dB = ftB - th;
+    const dA = compareFeet(ftA, th);
+    const dB = compareFeet(ftB, th);
 
     if((dA < 0 && dB > 0) || (dA > 0 && dB < 0)){
       const ratio = (th - ftA) / (ftB - ftA);
@@ -3683,7 +3708,7 @@ function buildExactFloodAccounting(rawPoints, t0, t1){
         startMs:p.startMs,
         endMs:p.endMs,
         peakFt:p.peakFt,
-        peakStage:p.stage
+        peakStage:stageNameFromDisplayFt(p.peakFt)
       };
     }else{
       cur.endMs = p.endMs;
@@ -3692,9 +3717,7 @@ function buildExactFloodAccounting(rawPoints, t0, t1){
         cur.peakFt = p.peakFt;
       }
 
-      if(stageRank(p.stage) > stageRank(cur.peakStage)){
-        cur.peakStage = p.stage;
-      }
+      cur.peakStage = stageNameFromDisplayFt(cur.peakFt);
     }
   }
 
@@ -3703,7 +3726,8 @@ function buildExactFloodAccounting(rawPoints, t0, t1){
   return out;
 }
 
-function updateFloodOutlook48(){
+function updateFloodOutlook48(nowMs){
+  if(!Number.isFinite(nowMs)) nowMs = Date.now();
   if(!f48MinorHrsEl || !f48ModerHrsEl || !f48MajorHrsEl || !f48ListEl || !f48MetaEl) return;
 
   const moreWasOpen = !!f48ListEl.querySelector("details.floodMore")?.open;
@@ -3724,7 +3748,6 @@ function updateFloodOutlook48(){
     return;
   }
 
-  const nowMs = Date.now();
   const t0 = nowMs;
   const t1 = nowMs + 72 * 3600 * 1000;
 
@@ -3771,7 +3794,7 @@ function updateFloodOutlook48(){
 
     const renderEvent = seg=>{
       const durH = Math.max(0, (seg.endMs - seg.startMs) / 3600000);
-      const when = `${fmtNiceDate(isoFromMs(seg.startMs))} · ${fmtESTTime(isoFromMs(seg.startMs))} → ${fmtESTTime(isoFromMs(seg.endMs))}`;
+      const when = formatFloodWindow(seg.startMs, seg.endMs);
       const sub  = `${durH.toFixed(1)}h · Peak ${seg.peakFt.toFixed(2)} ${unitText()}`;
       const badgeColor = stageColorVar(seg.peakStage);
 
@@ -4246,6 +4269,24 @@ const COASTAL_ALERT_PRIORITY = {warning:3, advisory:2, watch:1};
 let lastCoastalAlerts = [];
 let coastalAlertExpiryTimer;
 
+function currentCoastalAlerts(features){
+  // An update or cancellation can arrive alongside the message it replaces.
+  const actual = features.filter(f=>f?.properties && (f.properties.status ?? "Actual") === "Actual");
+  const superseded = new Set();
+  for(const {properties:p} of actual){
+    if(!["Update","Cancel"].includes(p.messageType) || !Array.isArray(p.references)) continue;
+    for(const ref of p.references){
+      if(ref?.identifier) superseded.add(ref.identifier);
+      if(ref?.["@id"]) superseded.add(ref["@id"]);
+    }
+  }
+  return actual.filter(({id,properties:p})=>
+    ["Alert","Update"].includes(p.messageType ?? "Alert") &&
+    !superseded.has(id) && !superseded.has(p.id) && !superseded.has(p["@id"])
+  ).map(coastalAlertFromFeature).filter(Boolean)
+    .sort((a,b)=>b.priority - a.priority || b.sent - a.sent);
+}
+
 function coastalAlertFromFeature(feature){
   const p = feature?.properties;
   if(typeof p?.event !== "string" || !/coastal flood/i.test(p.event)) return null;
@@ -4299,8 +4340,7 @@ async function updateAlerts(){
     if(!res.ok) throw new Error("alerts "+res.status);
     const j=await res.json();
     if(!Array.isArray(j?.features)) throw new Error("Invalid NWS alert response");
-    lastCoastalAlerts = j.features.map(coastalAlertFromFeature).filter(Boolean)
-      .sort((a,b)=>b.priority - a.priority || b.sent - a.sent);
+    lastCoastalAlerts = currentCoastalAlerts(j.features);
   }catch{
     renderCoastalAlerts(true);
     return;
@@ -4317,14 +4357,6 @@ async function updateAlerts(){
 const TS_STEP_MIN = 15;
 const TS_STEP_MS  = TS_STEP_MIN * 60 * 1000;
 const TS_MAX_DELTA_FT = 0.75;
-
-function compareFeet(value, reference){
-  if(!Number.isFinite(value) || !Number.isFinite(reference)) return NaN;
-  // Cover floating-point conversion error, preserving measured precision.
-  const tolerance = 8 * Number.EPSILON * Math.max(1, Math.abs(value), Math.abs(reference));
-  const difference = value - reference;
-  return Math.abs(difference) <= tolerance ? 0 : difference < 0 ? -1 : 1;
-}
 
 function filterSpikes15Min(values, maxDeltaFt=TS_MAX_DELTA_FT){
   const out = values.slice();
@@ -5009,9 +5041,9 @@ function sliceAfter(series, startISO){
 
 function colorForFtDisplay(ftDisplay){
   const T = THRESH[DISPLAY_DATUM];
-  if(ftDisplay>=T.majorLow) return "rgba(167,139,250,.95)";
-  if(ftDisplay>=T.moderateLow) return "rgba(251,113,133,.95)";
-  if(ftDisplay>=T.minorLow) return "rgba(251,191,36,.95)";
+  if(compareFeet(ftDisplay,T.majorLow)>=0) return "rgba(167,139,250,.95)";
+  if(compareFeet(ftDisplay,T.moderateLow)>=0) return "rgba(251,113,133,.95)";
+  if(compareFeet(ftDisplay,T.minorLow)>=0) return "rgba(251,191,36,.95)";
   return "rgba(45,212,191,.90)";
 }
 
@@ -5482,12 +5514,38 @@ function annualTooltipFooter(items, total){
   return [`${label}: ${count} flooding high ${count === 1 ? "tide" : "tides"}`];
 }
 
+// A century of bars can be only a few pixels per year on a phone.
+function syncAnnualYearPicker(chart){
+  const picker = $("annualYearPicker");
+  if(!picker) return;
+  const visible = chart.data.datasets.filter((_,i)=>chart.isDatasetVisible(i));
+  const records = [];
+  for(let index=chart.data.labels.length-1; index>=0; index--){
+    const year = chart.data.labels[index];
+    if(annualPredictionLookup.has(Number(year))) continue;
+    const values = visible.map(ds=>ds.data[index]).filter(Number.isFinite);
+    if(!values.length) continue;
+    const total = values.reduce((a,b)=>a+b,0);
+    const stage = visible.length === chart.data.datasets.length ? "" :
+      visible.length === 1 ? visible[0].label.toLowerCase() + " " : "visible ";
+    records.push([year, year + " · " + total + " " + stage + "flooding high " + (total === 1 ? "tide" : "tides")]);
+  }
+  const signature = JSON.stringify(records);
+  if(picker.dataset.records === signature) return;
+  const previous = picker.value;
+  picker.dataset.records = signature;
+  picker.hidden = !records.length;
+  picker.replaceChildren(new Option("Select year", ""), ...records.map(([year,text])=>new Option(text,year)));
+  if(records.some(([year])=>String(year) === previous)) picker.value = previous;
+}
+
 function ensureAnnual(){
   if(annualChart) return;
 
   const ctx = $("annualChart"); 
 
   annualChart = new Chart(ctx, {
+    plugins: [{id:"annualYearPicker", afterUpdate:syncAnnualYearPicker}],
     type: "bar",
     data: {
       labels: YEARS,
@@ -5968,7 +6026,8 @@ function seaLevelSeasonalCycleByMonth(){
   const counts = new Array(12).fill(0);
   if(!state?.relative?.length) return out;
 
-  for(const r of state.relative){
+  // Transient extensions of the trend display must not retime the flood scenarios.
+  for(const r of state.floodRelative || state.relative){
     const m = Number(r.month?.slice(5,7));
     if(!Number.isFinite(m) || m < 1 || m > 12) continue;
     let v = Number(r.relFt);
@@ -6495,7 +6554,7 @@ function normalizeSeaLevelPoint(row){
   if(!row) return null;
   const t = row.t || row.date || row.datetime || row.time || row.month;
   const ft = seaLevelNumber(row.ft ?? row.navd88 ?? row.value ?? row.mean ?? row.meanFt ?? row.waterLevel);
-  if(!t || !Number.isFinite(ft)) return null;
+  if(!t || !Number.isFinite(ft) || Math.abs(ft) >= 100) return null;
   const month = row.month || monthKeyFromDate(t);
   if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return null;
   const days = row.days == null ? null : seaLevelNumber(row.days);
@@ -6883,18 +6942,16 @@ async function fetchSeaLevelJson(){
       if(!res.ok) throw new Error(`HTTP ${res.status}`);
       const normalized = normalizeSeaLevelJson(await res.json());
       const {station, datum} = normalized;
-      if(station !== null){
-        const id = String(station);
-        const expectedDatum = GAUGE_TYPE !== "NOAA" && id === String(USGS_SITE) ? "NAVD88" :
-          NOAA_SEA_LEVEL_STATION_CANDIDATES.some(candidate=>String(candidate) === id) ? "MSL" : null;
-        if(!expectedDatum || (datum !== null && datum !== expectedDatum)){
-          throw new Error("Sea-level cache does not match a configured station and datum");
-        }
-      }else if(datum !== null && !["NAVD88", "MSL"].includes(datum)){
-        throw new Error("Sea-level cache has an unsupported datum");
+      const id = String(station);
+      const expectedDatum = GAUGE_TYPE !== "NOAA" && id === String(USGS_SITE) ? "NAVD88" :
+        NOAA_SEA_LEVEL_STATION_CANDIDATES.some(candidate=>String(candidate) === id) ? "MSL" : null;
+      if(!expectedDatum || datum !== expectedDatum){
+        throw new Error("Sea-level cache does not match a configured station and datum");
       }
       const monthly = validSeaLevelMonths(normalized);
-      if(!monthly.length) throw new Error("Sea-level cache has no usable monthly values");
+      if(!monthly.length || new Set(monthly.map(row=>row.month)).size !== monthly.length){
+        throw new Error("Sea-level cache has no unique monthly series");
+      }
       return { url:u, normalized, monthly };
     }catch(e){
       errs.push(`${u} (${e?.message || e})`);
@@ -6921,7 +6978,8 @@ async function fetchUSGSDailySeaLevel(startDate="2000-01-01", endDate=null){
   const ts = timeSeries.find(series=>
     series?.sourceInfo?.siteCode?.some(code=>String(code.value) === String(USGS_SITE)) &&
     series?.variable?.variableCode?.some(code=>String(code.value) === String(USGS_PARAM_PRIMARY)) &&
-    series.variable.unit?.unitCode === "ft"
+    series.variable.unit?.unitCode === "ft" &&
+    series.variable.options?.option?.some(option=>String(option.optionCode) === "00003")
   );
   const series = ts?.values?.[0]?.value || [];
   return series
@@ -6931,8 +6989,9 @@ async function fetchUSGSDailySeaLevel(startDate="2000-01-01", endDate=null){
       (!endDate || (p.t.slice(0,10) >= startDate && p.t.slice(0,10) <= endDate)));
 }
 
-async function fetchNOAAMonthlySeaLevel(){
-  const stations = [...new Set((NOAA_SEA_LEVEL_STATION_CANDIDATES || []).filter(Boolean).map(String))];
+async function fetchNOAAMonthlySeaLevel(startDate=null, endDate=null, stationId=null){
+  const stations = stationId ? [String(stationId)] :
+    [...new Set((NOAA_SEA_LEVEL_STATION_CANDIDATES || []).filter(Boolean).map(String))];
   const errors = [];
   for(const station of stations){
     try{
@@ -6943,13 +7002,13 @@ async function fetchNOAAMonthlySeaLevel(){
       url.searchParams.set("units", "english");
       url.searchParams.set("time_zone", "gmt");
       url.searchParams.set("format", "json");
-      url.searchParams.set("begin_date", "19000101");
-      url.searchParams.set("end_date", ymdCompactFromISO(nowISO()));
+      url.searchParams.set("begin_date", startDate ? startDate.replaceAll("-", "") : "19000101");
+      url.searchParams.set("end_date", endDate ? endDate.replaceAll("-", "") : ymdCompactFromISO(nowISO()));
       const res = await fetchWithTimeout(url.toString(), { cache:"no-store" }, 8000);
       if(!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if(json?.error?.message) throw new Error(json.error.message);
-      if(json?.metadata?.id != null && String(json.metadata.id) !== station){
+      if(String(json?.metadata?.id) !== station){
         throw new Error("NOAA monthly means are for a different station");
       }
       const rows = Array.isArray(json?.data) ? json.data : [];
@@ -6962,8 +7021,11 @@ async function fetchNOAAMonthlySeaLevel(){
           return { t:`${month}-15T00:00:00Z`, month, ft, stationName:json.metadata?.name || station };
         })
         .filter(Boolean);
-      if(points.length) return points;
-      errors.push(`${station}: no monthly means`);
+      const valid = points.filter(row =>
+        (!startDate || row.month >= startDate.slice(0,7)) && (!endDate || row.month <= endDate.slice(0,7)));
+      if(new Set(valid.map(row=>row.month)).size !== valid.length) throw new Error("Duplicate monthly mean");
+      if(valid.length || startDate) return valid.sort((a,b)=>a.month.localeCompare(b.month));
+      errors.push(station + ": no monthly means");
     }catch(e){
       errors.push(`${station}: ${e?.message || e}`);
     }
@@ -6990,13 +7052,34 @@ async function fetchDailySeaLevel(){
   return result.resolution === "monthly" ? result.monthly : result.daily;
 }
 
-function applySeaLevelSnapshot(normalized, source, monthly){
+function extendSeaLevelRegression(model, monthly){
+  if(!model?.officialTrend || !Number.isFinite(model.slope)) return null;
+  const points = monthly.map(row=>({x:decimalYearFromMonth(row.month), y:row.ft, month:row.month.slice(5)}));
+  const raw = seaLevelLinearRegression(points);
+  if(!raw) return null;
+  const seasonalAdjustmentsFt = {};
+  for(let m=1; m<=12; m++){
+    const key = String(m).padStart(2,"0");
+    const rows = points.filter(p=>p.month === key);
+    if(rows.length < 2) return null;
+    const mean = rows.reduce((sum,p)=>sum + p.y - (raw.intercept + raw.slope*p.x), 0) / rows.length;
+    seasonalAdjustmentsFt[key] = Number(mean.toFixed(6));
+  }
+  // Refit only the vertical origin. The published long-term NOAA rate is fixed.
+  const intercept = points.reduce((sum,p)=>sum + p.y - seasonalAdjustmentsFt[p.month] - model.slope*p.x,0) / points.length;
+  return {slope:model.slope, annualFt:model.slope, intercept, monthlyPoints:points.length,
+    officialTrend:model.officialTrend, seasonalAdjustmentsFt, method:model.method};
+}
+
+function applySeaLevelSnapshot(normalized, source, monthly, calibration = monthly){
   if(!monthly.length) throw new Error("No monthly sea level values available");
   const baseline = seaLevelBaseline(monthly);
   const relative = monthly.map(row=>({ month:row.month, relFt:row.ft - baseline.ft, ft:row.ft }));
   // The official trend's intercept was fitted to adjusted observations in the
   // original datum. Reject incomplete seasonal models instead of mixing series.
-  const model = normalized.regression;
+  const cachedModel = normalized.regression;
+  const model = cachedModel?.monthlyPoints === monthly.length
+    ? cachedModel : (extendSeaLevelRegression(cachedModel, monthly) || cachedModel);
   const hasCycle = model && Array.from({length:12}, (_,i)=>String(i+1).padStart(2,"0"))
     .every(key=>Number.isFinite(model.seasonalAdjustmentsFt?.[key]));
   const regression = hasCycle
@@ -7008,9 +7091,10 @@ function applySeaLevelSnapshot(normalized, source, monthly){
   const trendPeriod = official?.startYear && official?.endYear ? ` (${official.startYear}–${official.endYear})` : "";
   const description = official ? `Trend rate from NOAA ${official.stationName || official.station}${trendPeriod}.` : station;
   seaLevelMeta.textContent = description;
-  const signature = JSON.stringify([monthly.map(row=>[row.month,row.ft,row.days]),regression,source,station]);
+  const signature = JSON.stringify([monthly.map(row=>[row.month,row.ft,row.days]),regression,source,station,calibration.length]);
   if(SEA_LEVEL_STATE?.signature === signature) return;
-  SEA_LEVEL_STATE = { monthly, baseline, relative, regression, source, signature, description,
+  const floodRelative = calibration.length === relative.length ? relative : relative.slice(0, calibration.length);
+  SEA_LEVEL_STATE = { monthly, baseline, relative, floodRelative, regression, source, signature, description,
     providerFallback:!!normalized.resolution };
   renderSeaLevelChart();
   if(DOY_ANNUAL_FORECAST_ENABLED) renderDOYCumPanel();
@@ -7029,11 +7113,16 @@ async function supplementSeaLevelMonths(monthly, onPending){
     const previousMonths = SEA_LEVEL_BACKFILL?.monthly || [];
     onPending?.();
     try{
-      const daily = await fetchUSGSDailySeaLevel(startDate,lastCompleteDay);
+      const extra = GAUGE_TYPE === "NOAA"
+        ? await fetchNOAAMonthlySeaLevel(startDate,lastCompleteDay,USGS_SITE)
+        : filterSeaLevelMonthlyQuality(computeMonthlySeaLevel(await fetchUSGSDailySeaLevel(startDate,lastCompleteDay)));
+      // Keep already verified additions if one refresh is empty or incomplete.
+      const merged = new Map(previousMonths.map(row=>[row.month,row]));
+      for(const row of extra) merged.set(row.month,row);
       SEA_LEVEL_BACKFILL = { startDate, endDate:lastCompleteDay, retryAt:now.getTime()+86400000,
-        monthly:filterSeaLevelMonthlyQuality(computeMonthlySeaLevel(daily)) };
+        monthly:[...merged.values()].sort((a,b)=>a.month.localeCompare(b.month)) };
     }catch(error){
-      console.warn("Recent USGS daily means unavailable:", error);
+      console.warn("Recent sea level means unavailable:", error);
       SEA_LEVEL_BACKFILL = { startDate, endDate:lastCompleteDay, retryAt:now.getTime()+3600000, monthly:previousMonths };
     }
   }
@@ -7060,13 +7149,15 @@ async function updateSeaLevelTrends(){
       source = normalized.source;
       monthly = validSeaLevelMonths(normalized);
     }
-    if(GAUGE_TYPE !== "NOAA" && monthly.length && String(normalized.station) === String(USGS_SITE) && normalized.datum === "NAVD88"){
-      // Render valid local history while waiting for newer months from USGS.
+    const calibration = monthly;
+    const localDatum = GAUGE_TYPE === "NOAA" ? "MSL" : "NAVD88";
+    if(monthly.length && String(normalized.station) === String(USGS_SITE) && normalized.datum === localDatum){
+      // Render the validated archive immediately, then append completed months from the same station.
       monthly = await supplementSeaLevelMonths(monthly, ()=>{
         if(!SEA_LEVEL_STATE) applySeaLevelSnapshot(normalized, source, monthly);
       });
     }
-    applySeaLevelSnapshot(normalized, source, monthly);
+    applySeaLevelSnapshot(normalized, source, monthly, calibration);
   })().catch(error=>{
     console.warn("Sea level trends failed:", error);
     seaLevelMeta.textContent = SEA_LEVEL_STATE
@@ -8997,15 +9088,95 @@ function updateTimeseries(){
   return Promise.all([updateForecastTimeseries(), updateTimeseriesObservations()]);
 }
 
-async function resolvePeaksJsonUrl(){
+// The Blob is immutable and can be shared with a worker. Keep the original bytes
+// only until completion so an unsupported worker never needs a second download.
+async function readTideHistory(response, prepareTideHistory){
+  if(typeof Worker !== "function" || typeof Blob !== "function" || !response.blob || typeof Blob.prototype.text !== "function"){
+    return {json:await response.json()};
+  }
+  const source = await response.blob();
+  let worker, workerURL, timer;
+  try{
+    const dependencies = [normalizePeaksJson, annualYearFromEvent, inferStationAnnualCoverageYears,
+      getESTParts, addCoverageYearValue, addCoverageYearsFromValue, prepareTideHistory];
+    // Only local helper declarations are executable. Measurements travel as data.
+    const script = [
+      '"use strict";',
+      "const GAUGE_TYPE = " + JSON.stringify(GAUGE_TYPE) + ";",
+      "const TZ = " + JSON.stringify(TZ) + ";",
+      'const fmtPartsYMD = new Intl.DateTimeFormat("en-US",{timeZone:TZ,year:"numeric",month:"2-digit",day:"2-digit"});',
+
+      ...dependencies.map(fn => fn.toString()),
+      "self.onmessage = " + runTideWorker.toString() + ";"
+    ].join("\n");
+    workerURL = URL.createObjectURL(new Blob([script],{type:"text/javascript"}));
+    worker = new Worker(workerURL);
+    const prepared = await new Promise((resolve, reject)=>{
+      const rows = [];
+      timer = setTimeout(()=>resolve(null), 15000);
+      worker.onerror = event=>{ event.preventDefault(); resolve(null); };
+      worker.onmessageerror = ()=>resolve(null);
+      worker.onmessage = ({data})=>{
+        try{
+          if(data?.rows){
+            for(const row of data.rows) rows.push(row);
+            return;
+          }
+          if(!data?.state || data.count !== rows.length) return resolve(null);
+          const result = data.state;
+          for(const key of ["HISTORIC_CRESTS_NAVD", "HIGH_TIDES_NAVD", "USGS_HISTORY_NAVD"]){
+            result[key] = Array.from(result[key], index=>rows[index]);
+          }
+          resolve(result);
+        }catch(error){ reject(error); }
+      };
+      worker.postMessage(source);
+    });
+    if(prepared) return {prepared};
+  }catch{
+    // Worker creation or a helper import can be disallowed by the host policy.
+  }finally{
+    clearTimeout(timer);
+    worker?.terminate();
+    if(workerURL) URL.revokeObjectURL(workerURL);
+  }
+  return {json:JSON.parse(await source.text())};
+}
+
+async function runTideWorker({data}){
+  try{
+    const state = await prepareTideHistory(JSON.parse(await data.text()));
+    if(!state) return self.postMessage(null);
+    // Preserve shared event identity across the history, USGS and crest views.
+    const rows = [], indexes = new Map(), transfers = [];
+    for(const key of ["HISTORIC_CRESTS_NAVD", "HIGH_TIDES_NAVD", "USGS_HISTORY_NAVD"]){
+      const ids = Uint32Array.from(state[key], row=>{
+        if(!indexes.has(row)){
+          indexes.set(row, rows.length);
+          rows.push(row);
+        }
+        return indexes.get(row);
+      });
+      state[key] = ids;
+      transfers.push(ids.buffer);
+    }
+    // Keep each structured-clone task small, even on the largest archives.
+    for(let i=0;i<rows.length;i+=2048) self.postMessage({rows:rows.slice(i,i+2048)});
+    self.postMessage({state,count:rows.length}, transfers);
+  }catch{
+    self.postMessage(null);
+  }
+}
+
+async function resolvePeaksJsonUrl(prepareTideHistory){
   const errs = [];
   for(const u of PEAKS_JSON_PATH_CANDIDATES){
     try{
       const res = await fetch(`${u}?v=${Date.now()}`, { cache:"no-store" });
       if(!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
+      const decoded = await readTideHistory(res, prepareTideHistory);
       PEAKS_JSON_URL = u;
-      return { url:u, json };
+      return {url:u, ...decoded};
     }catch(e){
       errs.push(`${u} (${e?.message || e})`);
     }
@@ -9071,116 +9242,126 @@ function normalizePeaksJson(json){
 }
 
 async function initJSONBackedHistory(){
-  const { json } = await resolvePeaksJsonUrl();
-  const peaks = normalizePeaksJson(json); 
+  async function prepareTideHistory(json){
+    const peaks = normalizePeaksJson(json);
 
-  
-  const has2026Plus = peaks.some(e => {
-    const y = new Date(e.t).getUTCFullYear();
-    return Number.isFinite(y) && y >= 2026;
-  });
-
-  let livePeaks = [];
-  if(!has2026Plus){
-    try{
-      livePeaks = (await buildLiveFloodPeaksSince2026()).map(event => ({
-        ...event,
-        historyAgency: GAUGE_TYPE === "USGS" ? "USGS" : "NOAA"
-      }));
-    }catch(e){
-      console.warn("Live peaks build failed:", e);
-      livePeaks = [];
-    }
-  }
-
-  
-  stationAnnualCoverageYears = inferStationAnnualCoverageYears(json, peaks, livePeaks);
-  annualCoverageByYear = new Map((json.coverage || []).filter(r=>r && Number.isFinite(Number(r.year))).map(r=>[Number(r.year),r]));
-
-  const combined = [...peaks, ...livePeaks];
-
-  
-  function estParts(iso){
-    const p = fmtPartsYMD.formatToParts(new Date(iso)); 
-    return {
-      y: p.find(x=>x.type==="year")?.value,
-      m: p.find(x=>x.type==="month")?.value,
-      d: p.find(x=>x.type==="day")?.value
-    };
-  }
-
-  const bucketHourFormatter = new Intl.DateTimeFormat("en-US", {timeZone:TZ, hour:"2-digit", hourCycle:"h23"});
-  function estHour(iso){
-    const dt = new Date(iso);
-    const parts = bucketHourFormatter.formatToParts(dt);
-    return +(parts.find(x=>x.type==="hour")?.value || "0");
-  }
-
-  function tideBucket(iso){
-    return estHour(iso) < 12 ? "AM" : "PM";
-  }
-
-  function eventLocalDateKey(event){
-    if(/^\d{4}-\d{2}-\d{2}$/.test(String(event?.localDate || ""))) return String(event.localDate);
-    const { y, m, d } = estParts(event?.t);
-    return y && m && d ? `${y}-${m}-${d}` : "";
-  }
-
-  function applyOfficialCrestDateAuthority(events){
-    const bestCrestByDate = new Map();
-    for(const event of (events || [])){
-      if(!event?.officialCrestOverride) continue;
-      const dateKey = eventLocalDateKey(event);
-      const ft = Number(event?.ft);
-      if(!dateKey || !Number.isFinite(ft)) continue;
-      const prior = bestCrestByDate.get(dateKey);
-      if(!prior || ft > Number(prior.ft)) bestCrestByDate.set(dateKey, event);
-    }
-    if(!bestCrestByDate.size) return events || [];
-    return (events || []).filter(event => {
-      const dateKey = eventLocalDateKey(event);
-      const authoritative = bestCrestByDate.get(dateKey);
-      return !authoritative || event === authoritative;
+    const has2026Plus = peaks.some(e => {
+      const y = Number(e.y);
+      return Number.isFinite(y) && y >= 2026;
     });
-  }
 
-  function bestEventsByTideBucket(events){
-    const bestByKey = new Map();
-    for(const e of events){
-      const dt = new Date(e.t);
-      if(Number.isNaN(dt.getTime())) continue;
-
-      const ft = Number(e.ft);
-      if(!Number.isFinite(ft)) continue;
-
-      const dateKey = eventLocalDateKey(e);
-      if(!dateKey) continue;
-      const bucket = ["AM","PM"].includes(e.sourceBucket) ? e.sourceBucket : tideBucket(e.t);
-      const key = `${dateKey}|${bucket}`;
-      const prev = bestByKey.get(key);
-      if(!prev || ft > prev.ft) bestByKey.set(key, e);
+    let livePeaks = [];
+    if(!has2026Plus){
+      // Legacy files may require the page's live-observation fallback.
+      if(typeof buildLiveFloodPeaksSince2026 !== "function") return null;
+      try{
+        livePeaks = (await buildLiveFloodPeaksSince2026()).map(event => ({
+          ...event,
+          historyAgency: GAUGE_TYPE === "USGS" ? "USGS" : "NOAA"
+        }));
+      }catch(e){
+        console.warn("Live peaks build failed:", e);
+        livePeaks = [];
+      }
     }
-    return Array.from(bestByKey.values()).sort((a,b)=>new Date(b.t)-new Date(a.t));
+
+    const stationAnnualCoverageYears = inferStationAnnualCoverageYears(json, peaks, livePeaks);
+    const annualCoverageByYear = new Map((json.coverage || []).filter(r=>r && Number.isFinite(Number(r.year))).map(r=>[Number(r.year),r]));
+
+    const combined = [...peaks, ...livePeaks];
+
+    function estParts(iso){
+      const p = fmtPartsYMD.formatToParts(new Date(iso));
+      return {
+        y: p.find(x=>x.type==="year")?.value,
+        m: p.find(x=>x.type==="month")?.value,
+        d: p.find(x=>x.type==="day")?.value
+      };
+    }
+
+    const bucketHourFormatter = new Intl.DateTimeFormat("en-US", {timeZone:TZ, hour:"2-digit", hourCycle:"h23"});
+    function estHour(iso){
+      const dt = new Date(iso);
+      const parts = bucketHourFormatter.formatToParts(dt);
+      return +(parts.find(x=>x.type==="hour")?.value || "0");
+    }
+
+    function tideBucket(iso){
+      return estHour(iso) < 12 ? "AM" : "PM";
+    }
+
+    function eventLocalDateKey(event){
+      if(/^\d{4}-\d{2}-\d{2}$/.test(String(event?.localDate || ""))) return String(event.localDate);
+      const { y, m, d } = estParts(event?.t);
+      return y && m && d ? `${y}-${m}-${d}` : "";
+    }
+
+    function applyOfficialCrestDateAuthority(events){
+      const bestCrestByDate = new Map();
+      for(const event of (events || [])){
+        if(!event?.officialCrestOverride) continue;
+        const dateKey = eventLocalDateKey(event);
+        const ft = Number(event?.ft);
+        if(!dateKey || !Number.isFinite(ft)) continue;
+        const prior = bestCrestByDate.get(dateKey);
+        if(!prior || ft > Number(prior.ft)) bestCrestByDate.set(dateKey, event);
+      }
+      if(!bestCrestByDate.size) return events || [];
+      return (events || []).filter(event => {
+        const dateKey = eventLocalDateKey(event);
+        const authoritative = bestCrestByDate.get(dateKey);
+        return !authoritative || event === authoritative;
+      });
+    }
+
+    function bestEventsByTideBucket(events){
+      const bestByKey = new Map();
+      for(const e of events){
+        const dt = new Date(e.t);
+        if(Number.isNaN(dt.getTime())) continue;
+
+        const ft = Number(e.ft);
+        if(!Number.isFinite(ft)) continue;
+
+        const dateKey = eventLocalDateKey(e);
+        if(!dateKey) continue;
+        const bucket = ["AM","PM"].includes(e.sourceBucket) ? e.sourceBucket : tideBucket(e.t);
+        const key = `${dateKey}|${bucket}`;
+        const prev = bestByKey.get(key);
+        if(!prev || ft > prev.ft) bestByKey.set(key, e);
+      }
+      return Array.from(bestByKey.values()).sort((a,b)=>new Date(b.t)-new Date(a.t));
+    }
+
+    function isUSGSHistoryEvent(event){
+      return String(event?.historyAgency || "").toUpperCase() === "USGS"
+        || Boolean(event?.officialCrestOverride)
+        || /USGS/i.test(String(event?.source || ""));
+    }
+
+    const HISTORIC_CRESTS_NAVD = combined;
+    const authoritativeCombined = applyOfficialCrestDateAuthority(combined);
+    const HIGH_TIDES_NAVD = bestEventsByTideBucket(authoritativeCombined);
+    const USGS_HISTORY_NAVD = bestEventsByTideBucket(combined.filter(event => isUSGSHistoryEvent(event) && !event.officialCrestOverride && !event.officialCrestOnly));
+    return { stationAnnualCoverageYears, annualCoverageByYear, HISTORIC_CRESTS_NAVD, HIGH_TIDES_NAVD, USGS_HISTORY_NAVD };
   }
+  const {json, prepared} = await resolvePeaksJsonUrl(prepareTideHistory);
+  const history = prepared || await prepareTideHistory(json);
+  stationAnnualCoverageYears = history.stationAnnualCoverageYears;
+  annualCoverageByYear = history.annualCoverageByYear;
+  HISTORIC_CRESTS_NAVD = history.HISTORIC_CRESTS_NAVD;
+  HIGH_TIDES_NAVD = history.HIGH_TIDES_NAVD;
+  USGS_HISTORY_NAVD = history.USGS_HISTORY_NAVD;
 
-  function isUSGSHistoryEvent(event){
-    return String(event?.historyAgency || "").toUpperCase() === "USGS"
-      || Boolean(event?.officialCrestOverride)
-      || /USGS/i.test(String(event?.source || ""));
-  }
-
-  HISTORIC_CRESTS_NAVD = combined;
-  const authoritativeCombined = applyOfficialCrestDateAuthority(combined);
-  HIGH_TIDES_NAVD = bestEventsByTideBucket(authoritativeCombined);
-  USGS_HISTORY_NAVD = bestEventsByTideBucket(combined.filter(event => isUSGSHistoryEvent(event) && !event.officialCrestOverride && !event.officialCrestOnly));
-
-  
- applyFilter();
-updateMonthAveragesFromHistory();
-buildAnnualArrays();
-renderAnnual();
-refreshDOYFromHistory();
-
+  const yieldForInput = ()=>globalThis.scheduler?.yield?.() ?? new Promise(resolve=>setTimeout(resolve, 0));
+  applyFilter();
+  if(prepared) await yieldForInput();
+  updateMonthAveragesFromHistory();
+  if(prepared) await yieldForInput();
+  buildAnnualArrays();
+  renderAnnual();
+  if(prepared) await yieldForInput();
+  refreshDOYFromHistory();
 }
 
 
@@ -9201,6 +9382,7 @@ const NOAA_STATION_TIDECLOCK = "8557380";
 const CREST_WINDOW_HOURS = 2;
 const REQUIRE_WITHIN_HOURS = 1;
 const LIVE_START_ISO = "2026-01-01T00:00:00Z";
+// NWS land forecast zone NJZ024 for coastal flood alerts.
 const ALERT_POINT = {"lat":38.9731133,"lon":-74.837918};
 let DISPLAY_DATUM = "MLLW";
 const DATUMS = ["MLLW","NAVD88","MSL","MHHW"];
@@ -9627,7 +9809,7 @@ if(histLimitEl) histLimitEl.addEventListener("change", applyFilter);
 
 const resetBtn = $("resetBtn");
 if(resetBtn) resetBtn.addEventListener("click", ()=>{
-  minElevEl.value = THRESH[DISPLAY_DATUM].minorLow.toFixed(2);
+  minElevEl.value = String(THRESH[DISPLAY_DATUM].minorLow);
   maxElevEl.value = "";
   if(fromDateEl) fromDateEl.value = "";
   if(toDateEl)   toDateEl.value = "";
@@ -9664,11 +9846,10 @@ function setDatum(newDatum){
   const newMin = (navdMin === null) ? null : datumToDatum(navdMin, "NAVD88", DISPLAY_DATUM);
   const newMax = (navdMax === null) ? null : datumToDatum(navdMax, "NAVD88", DISPLAY_DATUM);
 
-  minElevEl.value = (newMin === null)
-    ? THRESH[DISPLAY_DATUM].minorLow.toFixed(2)
-    : newMin.toFixed(2);
-
-  maxElevEl.value = (newMax === null) ? "" : newMax.toFixed(2);
+  // Preserve an empty bound and keep fractional datum offsets through round trips.
+  const filterValue = value => value === null ? "" : String(Number(value.toFixed(6)));
+  minElevEl.value = filterValue(newMin);
+  maxElevEl.value = filterValue(newMax);
 
   
   if(DOY_CACHE){
@@ -9715,6 +9896,25 @@ boot().catch(err=>{
 });
 
 
+function resumeDashboard(){
+  if(document.visibilityState === "hidden") return;
+  const now = Date.now();
+  const issued = Date.parse(STATE.petssIssuedTime);
+  const end = Date.parse(STATE.pred72Mllw?.at(-1)?.t);
+  const valid = STATE.waterForecastProvider === V41_FORECAST_PROVIDER &&
+    issued <= now && now - issued <= 24 * FORECAST_HOUR_MS && end >= now + 72 * FORECAST_HOUR_MS;
+  if(STATE.pred72Mllw?.length){
+    if(!valid){
+      clearTimeout(forecastExpiryTimer);
+      clearWaterForecast();
+    }
+    renderTimeseries(now);
+  }
+  refreshDashboard();
+}
+
+document.addEventListener("visibilitychange", resumeDashboard);
+window.addEventListener("pageshow", event => { if(event.persisted) resumeDashboard(); });
 setInterval(refreshDashboard, 5*60*1000);
 
     
@@ -9728,9 +9928,9 @@ setInterval(refreshDashboard, 5*60*1000);
 
   const helpItems = [
     ["Live conditions", "Live conditions", "This shows the latest water level, today's high and low, and whether the next few days could reach flood levels."],
-    ["Observations", "Observations and forecast", "The solid line shows observations and the dashed line shows the forecast. Green shading spans the 10th to 90th percentiles."],
-    ["Flooding throughout the year", "Flooding throughout the year", "Each line counts floods as the year goes on. The year grid lists each annual total and controls which years are visible."],
-    ["Flooding over the years", "Flooding over the years", "This compares yearly flood counts so you can see whether flooding is becoming more common."],
+    ["Observations", "Observations and forecast", "The solid line shows observations and the dashed line shows the forecast. Green shading shows the spread of weather scenarios from the 10th to the 90th percentile."],
+    ["Flooding throughout the year", "Flooding throughout the year", "Each line counts flooding high tides in the USGS record. The annual bars also include NOAA readings, so their totals can differ."],
+    ["Flooding over the years", "Flooding over the years", "The annual bars combine USGS and NOAA records. The chart of floods within each year uses USGS readings only."],
     ["Sea Level Trends", "Sea level trends", "Seasonal adjustment removes the usual rise and fall of sea level each year. Turn on Forecast to see projections."],
     ["Average number of flood days per month", "Average floods by month", "This shows which months usually have more coastal flooding in the historic record."],
     ["Historic flooding filter", "Historic flooding filter", "Choose a water-height and date range to look up past flood events."],
@@ -10138,7 +10338,7 @@ setInterval(refreshDashboard, 5*60*1000);
     {
       title:()=>"Follow observations and predictions",
       needle:"Observations (",
-      body:()=>`<p>The solid line shows readings from ${observationAgency()} at ${stationName()}. The dashed line shows the forecast mean. Green shading spans the 10th to 90th percentiles. Hover or tap for times and levels.</p>`
+      body:()=>`<p>The solid line shows readings from ${observationAgency()} at ${stationName()}. The dashed line shows the forecast mean. Green shading shows the spread of weather scenarios from the 10th to the 90th percentile. Hover or tap for times and levels.</p>`
     },
     {
       title:()=>"See when flooding happens within a year",
