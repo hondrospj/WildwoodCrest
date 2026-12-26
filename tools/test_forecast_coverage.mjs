@@ -1,6 +1,10 @@
 import fs from 'node:fs';import vm from 'node:vm';import assert from 'node:assert/strict';
 const files=process.argv.slice(2);
-if(!files.length) files.push(new URL('../index.html', import.meta.url));
+if(!files.length){
+  files.push(new URL('../index.html',import.meta.url));
+  const pages=new URL('../pages/index.html',import.meta.url);
+  if(fs.existsSync(pages))files.push(pages);
+}
 const results=[];let checks=0;
 for(const file of files){
  const source=fs.readFileSync(file,'utf8');
@@ -9,9 +13,9 @@ for(const file of files){
  class FixedDate extends Date{static now(){return base;}}
  const node=()=>({textContent:'',innerHTML:'',querySelector:()=>null});
  const ctx={console,Date:FixedDate,fmtOutlookTime:new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'numeric',minute:'2-digit',timeZoneName:'short'}),THRESH:{MLLW:{minorLow:6,moderateLow:7,majorLow:8}},DISPLAY_DATUM:'MLLW',STATE:{},f48MinorHrsEl:node(),f48ModerHrsEl:node(),f48MajorHrsEl:node(),f48ListEl:node(),f48MetaEl:node(),toDisplayFtFromMllw:x=>x,unitText:()=> 'ft MLLW',fmtNiceDate:x=>x,fmtESTTime:x=>x};vm.createContext(ctx);
+ ctx.FORECAST_WINDOW_HOURS=JSON.parse(source.match(/^const FORECAST_WINDOW_HOURS = (.*);$/m)[1]);
  if(source.includes('function petssForecastEndMs('))vm.runInContext(extract('petssForecastEndMs'),ctx);
- const current=source.includes('function formatFloodWindow(');
- for(const f of [...(current?['compareFeet','formatFloodWindow']:[]),'stageNameFromDisplayFt','stageColorVar','interpFtAtMs','isoFromMs','stageRank','splitIntervalByFloodThresholds','buildExactFloodAccounting','updateFloodOutlook48'])vm.runInContext(extract(f),ctx);
+ for(const f of ['compareFeet','formatFloodWindow','stageNameFromDisplayFt','stageColorVar','interpFtAtMs','isoFromMs','stageRank','splitIntervalByFloodThresholds','buildExactFloodAccounting','updateFloodOutlook48'])vm.runInContext(extract(f),ctx);
  let n=0;const check=(label,f)=>{f();checks++;n++;};
  const pts=rows=>rows.map(([h,ftDisplay])=>({ms:base+h*H,ftDisplay}));
  let a=ctx.buildExactFloodAccounting(pts([[0,5],[1,9],[2,5]]),base,base+2*H);
@@ -25,9 +29,30 @@ for(const file of files){
  check('partial quiet forecast explicitly leaves missing hours unknown',()=>{assert.match(ctx.f48ListEl.innerHTML,/1.0 of 72.0 forecast hours/);assert.match(ctx.f48ListEl.innerHTML,/remaining hours are unknown/);assert.doesNotMatch(ctx.f48ListEl.innerHTML,/Next 72 hours stay flooding free/)});
  ctx.STATE.pred72Mllw=Array.from({length:73},(_,i)=>({t:new Date(base+i*H).toISOString(),ft:5}));ctx.updateFloodOutlook48();
  check('complete quiet forecast retains existing all-clear behavior',()=>{assert.match(ctx.f48ListEl.innerHTML,/No flood periods forecast/);assert.doesNotMatch(ctx.f48ListEl.innerHTML,/unknown|Partial forecast/)});
+ if(source.includes('STATE.waterForecastProvider')){
+  check('outlook keeps the selected provider and issuance without repeating details below the chart',()=>{
+   const label=node();
+   ctx.document={getElementById:id=>id==='forecastProvider'?label:null};
+   vm.runInContext(extract('showDashboardForecastProvider'),ctx);
+   ctx.STATE.petssIssuedTime=new Date(base).toISOString();
+   for(const provider of ['ShorelySafe V41','ShorelySafe V41 + GEFS','NOAA PETSS fallback']){
+    ctx.showDashboardForecastProvider(provider);ctx.updateFloodOutlook48();
+    assert.equal(ctx.STATE.waterForecastProvider,provider);
+    assert.equal(label.textContent,provider);
+    assert.equal(Date.parse(ctx.STATE.petssIssuedTime),base);
+    assert.equal(ctx.f48MetaEl.textContent,'');
+    assert.match(ctx.f48ListEl.innerHTML,/No flood periods forecast/);
+   }
+  });
+ }
+ ctx.STATE.pred72Mllw=Array.from({length:144},(_,i)=>({t:new Date(base+(i-11)*H).toISOString(),ft:9}));
+ ctx.updateFloodOutlook48();
+ check('a run issued twelve hours ago counts only the supported future interval',()=>{
+   assert.equal(ctx.f48MajorHrsEl.textContent,ctx.FORECAST_WINDOW_HOURS===null?'132.0':'72.0');
+   assert.doesNotMatch(ctx.f48ListEl.innerHTML,/Partial forecast|unknown/);
+ });
  ctx.STATE.pred72Mllw=[{t:new Date(base).toISOString(),ft:9},{t:new Date(base+H).toISOString(),ft:9},{t:new Date(base+72*H).toISOString(),ft:9}];ctx.updateFloodOutlook48();
  check('partial flood totals labelled as available periods only',()=>{assert.equal(ctx.f48MajorHrsEl.textContent,'1.0');assert.match(ctx.f48ListEl.innerHTML,/Partial forecast coverage/)});
- if(current){
  const field=name=>JSON.parse(source.match(new RegExp('^const '+name+' = (.*);$', 'm'))[1]);
  ctx.THRESH=field('THRESH');
  ctx.OFFSET_FROM_MLLW=field('OFFSET_FROM_MLLW');
@@ -71,6 +96,7 @@ for(const file of files){
    const calls=[];
    const resume=vm.createContext({
      Date:FixedDate, document:{visibilityState:'visible'}, V41_FORECAST_PROVIDER:'test', FORECAST_HOUR_MS:H,
+     STONE_HARBOR_V41_PROVIDER:'test',STONE_HARBOR_V41_HOUR_MS:H,
      STATE:{waterForecastProvider:'test',petssIssuedTime:new Date(base-24*H-1).toISOString(),pred72Mllw:[{t:new Date(base+100*H).toISOString()}]},
      forecastExpiryTimer:1, clearTimeout(){}, clearWaterForecast(){calls.push('clear');},
      renderTimeseries(){calls.push('render');}, refreshDashboard(){calls.push('request');}
@@ -80,15 +106,21 @@ for(const file of files){
    assert.deepEqual(calls,['clear','render','request']);
    calls.length=0;
    resume.STATE.petssIssuedTime=new Date(base-12*H).toISOString();
+   resume.STATE.pred72Mllw=Array.from({length:144},(_,i)=>({t:new Date(base+(i-11)*H).toISOString()}));
    resume.resumeDashboard();
    assert.deepEqual(calls,['render','request']);
    calls.length=0;
+   if(ctx.FORECAST_WINDOW_HOURS===null){
+     resume.STATE.pred72Mllw.pop();
+     resume.resumeDashboard();
+     assert.deepEqual(calls,['clear','render','request']);
+     calls.length=0;
+   }
    resume.document.visibilityState='hidden';
    resume.resumeDashboard();
    assert.deepEqual(calls,[]);
  });
 
- }
  results.push({source:file,checks:n,passed:true});
 }
 console.log(JSON.stringify({files:results,totalChecks:checks,passed:true},null,2));

@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import crypto from 'node:crypto';
 const files=process.argv.slice(2);
-if(!files.length) files.push(new URL('../index.html', import.meta.url));
+if(!files.length){
+  files.push(new URL('../index.html',import.meta.url));
+  const pages=new URL('../pages/index.html',import.meta.url);
+  if(fs.existsSync(pages))files.push(pages);
+}
 let total=0;const results=[];
 for(const file of files){
  const source=fs.readFileSync(file,'utf8');let checks=0;
@@ -20,15 +24,14 @@ for(const file of files){
  vm.createContext(ctx);
  for(const f of ['dashboardGaugeNumber','dashboardNoaaTimeIsValid','fetchNOAAHiloHighs','fetchUSGSDailySeaLevel','fetchNOAAMonthlySeaLevel'])vm.runInContext(extract(f),ctx);
  const check=(label,fn)=>{fn();checks++;};
- if(source.includes('const V41_FORECAST_PROVIDER =')){
-   checkForecastInput(source,check);
- }else{
+ checkForecastInput(source,check);
+ if(source.includes('function normalizePetssJsonToPoints(')){
    vm.runInContext(extract('normalizePetssJsonToPoints'),ctx);
- const valid=[{t:'2026-10-21T00:00:00Z',source_twl_mean:0,twl:9},{t:'2026-10-21T01:00:00Z',source_twl_mean:'-1.25',twl:9},{t:'2026-10-21T02:00:00Z',twl:2.75}];
- const parsed=ctx.normalizePetssJsonToPoints({points:[null,undefined,[],42,'bad',...valid,{t:'2026-10-21T03:00:00Z',twl:[]},{t:'2026-10-21T03:00:00Z',twl:true},{t:'bad date',twl:4}]});
- check('forecast null/object guards retain mean and actual zero',()=>assert.deepEqual(Array.from(parsed,p=>p.ft),[0,-1.25,2.75]));
- const baseline=ctx.normalizePetssJsonToPoints({points:valid});
- check('valid forecast scalar/clock values unchanged',()=>assert.deepEqual(Array.from(parsed,p=>[p.t,p.ft,p.minFt,p.maxFt]),Array.from(baseline,p=>[p.t,p.ft,p.minFt,p.maxFt])));
+   const valid=[{t:'2026-10-21T00:00:00Z',source_twl_mean:0,twl:9},{t:'2026-10-21T01:00:00Z',source_twl_mean:'-1.25',twl:9},{t:'2026-10-21T02:00:00Z',twl:2.75}];
+   const parsed=ctx.normalizePetssJsonToPoints({points:[null,undefined,[],42,'bad',...valid,{t:'2026-10-21T03:00:00Z',twl:[]},{t:'2026-10-21T03:00:00Z',twl:true},{t:'bad date',twl:4}]});
+   check('forecast null/object guards retain mean and actual zero',()=>assert.deepEqual(Array.from(parsed,p=>p.ft),[0,-1.25,2.75]));
+   const baseline=ctx.normalizePetssJsonToPoints({points:valid});
+   check('valid forecast scalar/clock values unchanged',()=>assert.deepEqual(Array.from(parsed,p=>[p.t,p.ft,p.minFt,p.maxFt]),Array.from(baseline,p=>[p.t,p.ft,p.minFt,p.maxFt])));
  }
  payload={predictions:[null,{type:'H',t:'2026-02-31 01:00',v:8},{type:'H',t:'bad',v:9},{type:'H',t:'2026-10-21 24:00',v:10},{type:'H',t:'2026-10-21 00:00',v:''},{type:'H',t:'2026-10-21 01:00',v:null},{type:'L',t:'2026-10-21 02:00',v:4},{type:'H',t:'2026-10-21 03:00',v:'0'},{type:'H',t:'2026-10-21 04:00',v:'7.5'}]};
  const hilo=await ctx.fetchNOAAHiloHighs({station:'test',beginYMD:'20261021',endYMD:'20261022'});

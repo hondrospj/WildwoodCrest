@@ -57,6 +57,9 @@ function makeContext(nowIso) {
     TZ: helpers.TZ, GAUGE_TYPE: "USGS", DISPLAY_DATUM: "NAVD88", COOPS_STATION: pipeline.noaaStationId,
     THRESH: { NAVD88: history.thresholdsNAVD88 },
     fmtPartsYMD: new Intl.DateTimeFormat("en-US", { timeZone: helpers.TZ, year: "numeric", month: "2-digit", day: "2-digit" }),
+    DEFAULT_GAUGE_ID:history.site, CHARTS_AVAILABLE:true, DOY_PAST_HIDDEN_OBSERVED_YEARS:new Set(), isChartZoomed:()=>false,
+    HISTORY_LOCAL_SERIES:()=>context.USGS_HISTORY_NAVD, DOY_HISTORY_LOAD_STATE:"loading",
+    rankedHistorySource:null, rankedHistoricRows:null,
     HIGH_TIDES_NAVD: [], USGS_HISTORY_NAVD: [], HISTORIC_CRESTS_NAVD: [],
     stationAnnualCoverageYears: new Set(), annualCoverageByYear: new Map(),
     ANNUAL_PREDICTIONS_ENABLED: false, YEARS: [], annualMinor: [], annualModerate: [], annualMajor: [], annualSource: [],
@@ -91,8 +94,8 @@ function makeContext(nowIso) {
   vm.runInContext("DOY_SELECTED_YEARS = new Set();", context);
   install(context, ["dashboardGaugeNumber", "getESTParts", "annualYearFromEvent", "countEventsFromListForYear", "buildStationAnnualCountsMap",
     "addCoverageYearValue", "addCoverageYearsFromValue", "inferStationAnnualCoverageYears", "noaaLongTermSourceName", "buildAnnualArrays",
-    "normalizePeaksJson", "historicDateKey", "historicRowPriority", "combinedHistoricRowsNavd",
-    "isLeapYear", "calIndex365", "monthStarts365", "doyFloodStageDisplayFt", "doyStageLabel",
+    "normalizePeaksJson", "historicDateKey", "historicRowPriority", "buildHistoricRowsNavd", "combinedHistoricRowsNavd",
+    "isLeapYear", "calIndex365", "monthStarts365", "doyFloodStageDisplayFt", "thresholdText", "doyStageLabel",
     "buildDOYYearDailyCountsFromEvents", "computeDOYStatsFromEvents", "refreshDOYFromHistory",
     "buildYTDSeriesFromEvents", "emptyCurrentYTDSeries", "getDOYSelectableYears", "ensureDOYSelectedRange",
     "normalizeDOYSelectedRange", "getDOYEffectiveSelectedYears", "setDOYRange", "resetDOYForecastVisibility", "initJSONBackedHistory"]);
@@ -191,7 +194,8 @@ async function main() {
 
   await test("historic date filters use local civil dates, including late-evening crests", () => {
     const filterContext = makeContext("2026-09-04T12:00:00Z");
-    install(filterContext, ["applyFilter"]);
+    install(filterContext, ["dashboardHistoryReady", "applyFilter"]);
+    filterContext.DOY_HISTORY_LOAD_STATE = "loaded";
     filterContext.minElevEl = filterContext.maxElevEl = { value: "" };
     filterContext.fromDateEl = filterContext.toDateEl = { value: "2026-09-03" };
     filterContext.sortModeEl = { value: "desc" };
