@@ -2561,7 +2561,7 @@ a.brand *{
 
       
       <div class="panel">
-        <div class="panelTitle">Flood outlook (Next 72 Hours)</div>
+        <div class="panelTitle">Flood outlook (144-hour run)</div>
 
         <div class="outlookTop" aria-label="Total flood hours by type">
           <div class="miniStat">
@@ -3749,7 +3749,7 @@ function updateFloodOutlook48(nowMs){
   }
 
   const t0 = nowMs;
-  const t1 = nowMs + 72 * 3600 * 1000;
+  const t1 = Date.parse(pred.at(-1).t);
 
   const rawPts = pred
     .map(p=>{
@@ -3785,7 +3785,7 @@ function updateFloodOutlook48(nowMs){
       <div class="event">
         <div class="eventLeft">
           <div class="eventWhen">${hasFullCoverage ? "No flood periods forecast" : "No flood periods in available forecast"}</div>
-          <div class="eventSub">${hasFullCoverage ? "Next 72 hours stay flooding free" : coverageNote}</div>
+          <div class="eventSub">${hasFullCoverage ? "No flooding in the remaining forecast" : coverageNote}</div>
         </div>
         <div class="eventBadge" style="color:var(--ok)">Below</div>
       </div>`;
@@ -3964,6 +3964,23 @@ const DASHBOARD_V41_STATION = {"agency": "USGS", "gauge": "01411390", "key": "85
 
 const SHARED_V41_URL = "https://hondrospj.github.io/statewide-service/data/v41_forecasts_mllw.json";
 
+// The standard feed is already weighted. The IFS control also participates in EPS.
+// Older releases specify the source and physical path count without family metadata.
+function isEuropeanV41(feed, station) {
+  const families = ["ifs", "eps", "aifs", "aifs_ens"];
+  const counts = [1, 50, 1, 51];
+  const matches = (obj, test) => obj == null || (Object.keys(obj).length === 4 &&
+    families.every((key, index) => test(obj[key], index)));
+  return feed?.source === "ShorelySafe v41" && feed.variant == null &&
+    (feed.replay == null || feed.replay === false) && station?.physical_paths === 103 &&
+    (feed.physical_paths == null || feed.physical_paths === 103) &&
+    station.issued_crest_hold == null && station.model_time_utc === feed.model_time_utc &&
+    [feed.family_weights, feed.v41_family_weights, station.family_weights].every(
+      weights => matches(weights, value => value === 0.25)) &&
+    matches(feed.family_paths, (value, i) => value === counts[i]) &&
+    matches(feed.family_issues_utc, stamp => Date.parse(stamp) === Date.parse(feed.model_time_utc));
+}
+
 function parseSharedV41(feed, now=Date.now()) {
   const spec = DASHBOARD_V41_STATION;
   const station = feed?.stations?.[spec.key];
@@ -3974,9 +3991,12 @@ function parseSharedV41(feed, now=Date.now()) {
       station?.station_id !== spec.key || station.gauge_agency !== spec.agency || station.gauge_id !== spec.gauge ||
       station.datum !== "MLLW" || station.navd88_to_mllw_ft !== spec.feedMllwOffset || station.physical_paths !== 103 ||
       issue !== Date.parse(feed.model_time_utc) || !Number.isFinite(issue) || issue % (6 * hour) !== 0 ||
-      issue > now || now - issue > 24 * hour || !Array.isArray(station.points) ||
-      station.points.length !== station.forecast_hours || station.points.length < 72) {
+      issue > now || now - issue > 18 * hour || !isEuropeanV41(feed, station) ||
+      !(Date.parse(feed.generated_utc) >= issue && Date.parse(feed.generated_utc) <= now + 300000)) {
     throw new Error("Forecast failed its station, datum, or issue checks");
+  }
+  if (!Array.isArray(station.points) || station.points.length !== 144 || station.forecast_hours !== 144) {
+    throw new Error("Forecast is incomplete");
   }
   const adjustment = -OFFSET_FROM_MLLW.NAVD88 - spec.feedMllwOffset;
   const points = station.points.map((row, index) => {
@@ -3990,7 +4010,7 @@ function parseSharedV41(feed, now=Date.now()) {
     return {t, ft, minFt, maxFt};
   });
   const end = Date.parse(points.at(-1).t);
-  if (end !== Date.parse(station.through_utc) || end < now + 72 * hour) {
+  if (end !== Date.parse(station.through_utc) || end !== issue + 144 * hour) {
     throw new Error("Forecast is incomplete");
   }
   return {points, issuedTime:new Date(issue).toISOString(), provider:V41_FORECAST_PROVIDER};
@@ -6406,7 +6426,7 @@ function updateTsAnnualForecastChartFromState(){
 
 function buildTimeseriesSamples(nowMs, observations, forecast, forecastEnabled, cachedHighs){
   const obsStartMs = nowMs - 24*HOUR_MS;
-  const forecastEndMs = nowMs + 72*HOUR_MS;
+  const forecastEndMs = Date.parse(forecast?.at(-1)?.t) || nowMs;
   const obsMap = new Map();
   for(const p of observations){
     const t = Date.parse(p.t);
@@ -9064,14 +9084,14 @@ async function updateForecastTimeseries(){
   const issued = Date.parse(STATE.petssIssuedTime);
   const end = Date.parse(STATE.pred72Mllw?.at(-1)?.t);
   const retainedIsCurrent = STATE.waterForecastProvider === V41_FORECAST_PROVIDER &&
-    issued <= now && now - issued <= 24 * FORECAST_HOUR_MS && end >= now + 72 * FORECAST_HOUR_MS;
+    issued <= now && now - issued <= 18 * FORECAST_HOUR_MS &&
+    STATE.pred72Mllw?.length === 144 && end === issued + 144 * FORECAST_HOUR_MS;
   if (forecast?.provider === V41_FORECAST_PROVIDER && (!retainedIsCurrent || Date.parse(forecast.issuedTime) >= issued)) {
     showDashboardForecastProvider(forecast.provider);
     STATE.pred72Mllw = forecast.points;
     STATE.petssIssuedTime = forecast.issuedTime;
     STATE.petssUnavailableReason = null;
-    const expiry = Math.min(Date.parse(forecast.issuedTime) + 24 * FORECAST_HOUR_MS,
-                            Date.parse(forecast.points.at(-1).t) - 72 * FORECAST_HOUR_MS);
+    const expiry = Date.parse(forecast.issuedTime) + 18 * FORECAST_HOUR_MS;
     clearTimeout(forecastExpiryTimer);
     forecastExpiryTimer = setTimeout(() => {
       clearWaterForecast();
@@ -9902,7 +9922,8 @@ function resumeDashboard(){
   const issued = Date.parse(STATE.petssIssuedTime);
   const end = Date.parse(STATE.pred72Mllw?.at(-1)?.t);
   const valid = STATE.waterForecastProvider === V41_FORECAST_PROVIDER &&
-    issued <= now && now - issued <= 24 * FORECAST_HOUR_MS && end >= now + 72 * FORECAST_HOUR_MS;
+    issued <= now && now - issued <= 18 * FORECAST_HOUR_MS &&
+    STATE.pred72Mllw?.length === 144 && end === issued + 144 * FORECAST_HOUR_MS;
   if(STATE.pred72Mllw?.length){
     if(!valid){
       clearTimeout(forecastExpiryTimer);
@@ -10333,7 +10354,7 @@ setInterval(refreshDashboard, 5*60*1000);
     {
       title:()=>"Read today's conditions first",
       needle:"Live conditions",
-      body:()=>"<p>See the latest measured level and today's range on the left, with forecast flood periods for the next 72 hours on the right. Minor, Moderate, and Major describe impact categories—not water depth.</p>"
+      body:()=>"<p>See the latest measured level and today's range on the left, with forecast flood periods through hour 144 of the model run on the right. Minor, Moderate, and Major describe impact categories—not water depth.</p>"
     },
     {
       title:()=>"Follow observations and predictions",
