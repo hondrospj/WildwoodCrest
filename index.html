@@ -7,10 +7,9 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <title>Wildwood Crest Tidal Flood Dashboard</title>
 
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <link rel="preconnect" href="https://api.waterdata.usgs.gov" crossorigin>
+  <link rel="preload" as="script" href="assets/chart.umd.js">
 
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 
   <style id="dashboard-highlands-ui-20261019" data-ui-sha256="3e9cf4e50063bf5297dfaa377975856fea6db69cad5bb752ace6b08e34d374d5">
 
@@ -2007,6 +2006,11 @@ a.brand *{
     .shorelyLegendSwatch.isDashed{
       background:repeating-linear-gradient(90deg, var(--shorely-legend-color, rgba(234,240,255,.86)) 0 7px, transparent 7px 12px);
     }
+    #monthAvgMeta:empty, #doyMeta:empty, #seaLevelMeta:empty {display:none}
+    .chartsUnavailable :is(.chartWrap,.chartWrapTall){display:none}
+    .shorelyLegendSwatch.hasForecastBand{
+      box-shadow:0 0 0 4px rgba(74,222,128,.28);
+    }
     .shorelyLegendSwatch.isBox{
       width:16px;
       height:13px;
@@ -2603,7 +2607,7 @@ a.brand *{
   <div style="height:14px"></div>
 <div class="card">
     <div class="hrow paneControlHeader obsHeaderControls">
-      <h2>Observations (USGS) & Predictions (<span id="forecastProvider">Loading…</span>)</h2>
+      <h2>Observations (USGS) & Predictions</h2><span id="forecastProvider" hidden></span>
       <div class="paneToggleGroup">
         <button class="btn predictionToggle" id="tsAnnualForecastToggle" type="button" aria-pressed="false">
           <span class="predictionToggleTrack" aria-hidden="true"><span class="predictionToggleKnob"></span></span>
@@ -2615,6 +2619,7 @@ a.brand *{
       </div>
     </div>
 
+    <p class="hint" id="chartStatus" role="status" hidden>Charts unavailable.</p>
     <div class="chartWrapTall">
       <canvas id="tsChart"></canvas>
     </div>
@@ -2890,13 +2895,16 @@ a.brand *{
     </div>
   </section>
 </div>
+<script src="assets/chart.umd.js"></script>
 <script>
 
 
 
 const TZ = "America/New_York";
 
+const CHARTS_AVAILABLE = typeof window.Chart === "function";
 if(window.Chart?.defaults?.font){
+  Chart.defaults.animation = false;
   Chart.defaults.font.size = 13;
 }
 
@@ -3033,18 +3041,59 @@ if(bounds.length > 1){
   setTimeout(()=>_gaugeMap.invalidateSize(true), 100);
 }
 
+let gaugeMapAssets;
+function loadGaugeMapAssets(){
+  if(gaugeMapAssets) return gaugeMapAssets;
+
+  const css = document.createElement("link");
+  css.rel = "stylesheet";
+  css.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+  const script = document.createElement("script");
+  script.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+  const load = element => new Promise((resolve, reject) => {
+    element.addEventListener("load", resolve, {once:true});
+    element.addEventListener("error", () => reject(new Error("Leaflet asset failed to load")), {once:true});
+    document.head.appendChild(element);
+  });
+
+  gaugeMapAssets = Promise.all([load(css), load(script)]).catch(error => {
+    css.remove();
+    script.remove();
+    gaugeMapAssets = undefined;
+    throw error;
+  });
+  return gaugeMapAssets;
+}
+
 function hookGaugeMapAccordion(){
   const acc = document.getElementById("mapAcc");
-  if(!acc) return;
+  const map = document.getElementById("gaugeMap");
+  if(!acc || !map) return;
 
-  acc.addEventListener("toggle", ()=>{
-    if(acc.open){
-      setTimeout(()=>{
-        ensureGaugeMap();
-        if(_gaugeMap) _gaugeMap.invalidateSize(true);
-      }, 50);
+  const load = () => {
+    if(!acc.open) return;
+    loadGaugeMapAssets().then(() => {
+      if(acc.open) ensureGaugeMap();
+    }).catch(error => console.warn("Gauge map unavailable:", error));
+  };
+  const observer = "IntersectionObserver" in window ? new IntersectionObserver(entries => {
+    if(entries.some(entry => entry.isIntersecting)){
+      observer.unobserve(map);
+      load();
     }
-  });
+  }, {rootMargin:"240px"}) : null;
+
+  const onToggle = () => {
+    if(!acc.open){
+      observer?.unobserve(map);
+    }else if(observer && !_gaugeMap){
+      observer.observe(map);
+    }else{
+      load();
+    }
+  };
+  acc.addEventListener("toggle", onToggle);
+  onToggle();
 }
 
 
@@ -3181,36 +3230,36 @@ let DOY_FORECAST_DOT_VISIBLE = true;
 let DOY_FORECAST_RANGE_VISIBLE = true;
 
 
+const FLOOD_STAGE_VIEWS = ["minor", "moderate", "major"];
+
 function setSegActive(segEl, val){
   if(!segEl) return;
   segEl.querySelectorAll(".segBtn").forEach(b=>{
-    b.classList.toggle("isActive", b.dataset.val === val);
+    const active = b.dataset.val === val;
+    b.classList.toggle("isActive", active);
+    b.setAttribute("aria-pressed", String(active));
   });
 }
 
-function applyMonthView(){
- if(monthAvgChart){
-  
-  const showAll = (MONTH_VIEW === "total");
-
-  monthAvgChart.data.datasets[0].hidden = !showAll && (MONTH_VIEW !== "minor");
-  monthAvgChart.data.datasets[1].hidden = !showAll && (MONTH_VIEW !== "moderate");
-  monthAvgChart.data.datasets[2].hidden = !showAll && (MONTH_VIEW !== "major");
-
-  monthAvgChart.update();
-}
+function applyFloodStageView(chart, view){
+  if(!chart) return;
+  FLOOD_STAGE_VIEWS.forEach((stage, index)=>{
+    chart.setDatasetVisibility(index, view === "total" || view === stage);
+  });
+  chart.update();
 }
 
-function applyAnnualView(){
-  if(!annualChart) return;
-
-  const showAll = (ANNUAL_VIEW === "total");
-
-  annualChart.data.datasets[0].hidden = !showAll && (ANNUAL_VIEW !== "minor");
-  annualChart.data.datasets[1].hidden = !showAll && (ANNUAL_VIEW !== "moderate");
-  annualChart.data.datasets[2].hidden = !showAll && (ANNUAL_VIEW !== "major");
-
-  annualChart.update();
+function syncFloodStageView(chart){
+  if(chart !== annualChart && chart !== monthAvgChart) return;
+  const visible = FLOOD_STAGE_VIEWS.filter((_, index)=>chart.isDatasetVisible(index));
+  const view = visible.length === FLOOD_STAGE_VIEWS.length ? "total" : visible.length === 1 ? visible[0] : null;
+  if(chart === annualChart){
+    ANNUAL_VIEW = view;
+    setSegActive($("annualViewSeg"), view);
+  }else{
+    MONTH_VIEW = view;
+    setSegActive($("monthViewSeg"), view);
+  }
 }
 
 function hookMonthViewSwitch(){
@@ -3223,7 +3272,7 @@ function hookMonthViewSwitch(){
 
     MONTH_VIEW = btn.dataset.val;
     setSegActive(seg, MONTH_VIEW);
-    applyMonthView();
+    applyFloodStageView(monthAvgChart, MONTH_VIEW);
   });
 
   
@@ -3240,7 +3289,7 @@ function hookAnnualViewSwitch(){
 
     ANNUAL_VIEW = btn.dataset.val;
     setSegActive(seg, ANNUAL_VIEW);
-    applyAnnualView();
+    applyFloodStageView(annualChart, ANNUAL_VIEW);
   });
 
   
@@ -3328,15 +3377,16 @@ function fmtESTTime(iso){ return fmtTime.format(new Date(iso)); }
 
 function fmtESTFull(iso){ return fmtFull.format(new Date(iso)); }
 function fmtESTDay(iso){ return fmtDay.format(new Date(iso)); }
-function fmtNiceDate(iso){
-  const d = new Date(iso);
-  if(Number.isNaN(d.getTime())) return "";
-  const parts = new Intl.DateTimeFormat("en-US", {
+const fmtNiceDateFormatter = new Intl.DateTimeFormat("en-US", {
     timeZone: TZ,
     year: "numeric",
     month: "long",
     day: "numeric"
-  }).formatToParts(d);
+  });
+function fmtNiceDate(iso){
+  const d = new Date(iso);
+  if(Number.isNaN(d.getTime())) return "";
+  const parts = fmtNiceDateFormatter.formatToParts(d);
 
   const month = parts.find(p=>p.type==="month")?.value || "";
   const dayN  = + (parts.find(p=>p.type==="day")?.value || "0");
@@ -3356,8 +3406,7 @@ function getESTParts(date=new Date()){
   return { y:+p.find(x=>x.type==="year").value, m:+p.find(x=>x.type==="month").value, d:+p.find(x=>x.type==="day").value };
 }
 
-function getTZDateTimeParts(date=new Date()){
-  const p = new Intl.DateTimeFormat("en-US", {
+const getTZDateTimePartsFormatter = new Intl.DateTimeFormat("en-US", {
     timeZone: TZ,
     year: "numeric",
     month: "2-digit",
@@ -3366,7 +3415,9 @@ function getTZDateTimeParts(date=new Date()){
     minute: "2-digit",
     second: "2-digit",
     hourCycle: "h23"
-  }).formatToParts(date);
+  });
+function getTZDateTimeParts(date=new Date()){
+  const p = getTZDateTimePartsFormatter.formatToParts(date);
 
   const val = type => p.find(x => x.type === type)?.value || "0";
 
@@ -3665,7 +3716,7 @@ function updateFloodOutlook48(){
       <div class="event">
         <div class="eventLeft">
           <div class="eventWhen">Forecast unavailable</div>
-          <div class="eventSub">NOAA/PETSS data did not load</div>
+          <div class="eventSub">${STATE.petssUnavailableReason || "Waiting for a current forecast"}</div>
         </div>
         <div class="eventBadge" style="color:var(--muted)">—</div>
       </div>`;
@@ -3797,7 +3848,17 @@ function historicRowPriority(r){
   return 1;
 }
 
+let rankedHistorySource;
+let rankedHistoricRows;
 function combinedHistoricRowsNavd(){
+  if(rankedHistorySource !== HISTORIC_CRESTS_NAVD){
+    rankedHistoricRows = buildHistoricRowsNavd();
+    rankedHistorySource = HISTORIC_CRESTS_NAVD;
+  }
+  return rankedHistoricRows;
+}
+
+function buildHistoricRowsNavd(){
   // The historic catalogue is independent of the USGS-only seasonal chart.
   // A date can contain several distinct tidal crests; only exact duplicates merge.
   const bestByCrest = new Map();
@@ -3860,123 +3921,62 @@ function renderLiveReadingStatus(){
   }
 }
 
-function normalizePetssJsonToPoints(json){
-  const rows = Array.isArray(json?.points) ? json.points : Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : [];
-  return rows.filter(p => p && typeof p === "object" && !Array.isArray(p)).map(p => {
-    const value = p.source_twl_mean ?? p.twl;
-    const ft = dashboardGaugeNumber(value);
-    return {t:p.t ?? p.time ?? p.validTime, ft, minFt:ft, maxFt:ft};
-  }).filter(p => Number.isFinite(Date.parse(p.t)) && Number.isFinite(p.ft) && Math.abs(p.ft)<100)
-    .sort((a,b) => Date.parse(a.t)-Date.parse(b.t));
-}
-
-async function fetchFirstOkJson(urls){
-  const errs = [];
-  const attempts = 2;
-  for(let attempt = 1; attempt <= attempts; attempt++){
-    for(const u of urls){
-      try{
-        const res = await fetch(`${u}?v=${Date.now()}`, { cache:"no-store" });
-        if(!res.ok) throw new Error(`HTTP ${res.status}`);
-        const j = await res.json();
-        return { url: u, json: j };
-      }catch(e){
-        errs.push(`${u} attempt ${attempt} (${e?.message || e})`);
-      }
-    }
-    if(attempt < attempts) await new Promise(resolve => setTimeout(resolve, 350));
-  }
-  throw new Error("PETSS JSON not found. Tried: " + errs.join(" | "));
-}
-
-const DASHBOARD_V41_STATION = {"agency": "USGS", "gauge": "01411390", "key": "8535901", "petssKey": "8535901", "feedMllwOffset": 2.77, "provider": "ShorelySafe V41 \u00b7 Cape May Harbor gauge"};
-const SHARED_V41_URL = 'https://hondrospj.github.io/statewide-service/data/v41_forecasts_mllw.json';
-const SHARED_PETSS_URL = 'https://hondrospj.github.io/statewide-service/data/petss_forecasts_all_mllw.json';
+const V41_FORECAST_PROVIDER = "ShorelySafe V41 · Cape May Harbor gauge";
 const FORECAST_HOUR_MS = 3600000;
 
-async function readSharedForecast(url) {
-  const response = await fetchWithTimeout(`${url}?v=${Date.now()}`, {cache:'no-store'}, 8000);
-  if (!response.ok) throw new Error(`Shared forecast returned HTTP ${response.status}`);
-  return response.json();
+// Keep the timeout active until the response body has finished downloading.
+async function readV41File(url, binary=false) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(url, {cache:"no-store", signal:controller.signal});
+    if (!response.ok) throw new Error(`Forecast request failed (HTTP ${response.status})`);
+    return await (binary ? response.arrayBuffer() : response.json());
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-function parseSharedV41(feed, now = Date.now()) {
+const DASHBOARD_V41_STATION = {"agency": "USGS", "gauge": "01411390", "key": "8535901", "feedMllwOffset": 2.77};
+
+const SHARED_V41_URL = "https://hondrospj.github.io/statewide-service/data/v41_forecasts_mllw.json";
+
+function parseSharedV41(feed, now=Date.now()) {
   const spec = DASHBOARD_V41_STATION;
   const station = feed?.stations?.[spec.key];
   const issue = Date.parse(station?.model_time_utc);
-  if (feed?.schema_version !== 1 || feed.source !== 'ShorelySafe v41' || feed.model_version !== 'v41' ||
-      feed.forecast_statistic !== 'ensemble_mean' || feed.datum !== 'MLLW' || feed.units !== 'ft' ||
+  const hour = FORECAST_HOUR_MS;
+  if (feed?.schema_version !== 1 || feed.source !== "ShorelySafe v41" || feed.model_version !== "v41" ||
+      feed.forecast_statistic !== "ensemble_mean" || feed.datum !== "MLLW" || feed.units !== "ft" ||
       station?.station_id !== spec.key || station.gauge_agency !== spec.agency || station.gauge_id !== spec.gauge ||
-      station.datum !== 'MLLW' || station.physical_paths !== 103 || issue !== Date.parse(feed.model_time_utc) ||
-      !Number.isFinite(issue) || issue % (6 * FORECAST_HOUR_MS) !== 0 || issue > now || now - issue > 24 * FORECAST_HOUR_MS ||
-      !Array.isArray(station.points) || station.points.length < 72 || station.points.length !== station.forecast_hours) {
-    throw new Error('Shared V41 forecast failed its station, datum, or issue checks');
+      station.datum !== "MLLW" || station.navd88_to_mllw_ft !== spec.feedMllwOffset || station.physical_paths !== 103 ||
+      issue !== Date.parse(feed.model_time_utc) || !Number.isFinite(issue) || issue % (6 * hour) !== 0 ||
+      issue > now || now - issue > 24 * hour || !Array.isArray(station.points) ||
+      station.points.length !== station.forecast_hours || station.points.length < 72) {
+    throw new Error("Forecast failed its station, datum, or issue checks");
   }
-  const datumAdjustment = -OFFSET_FROM_MLLW.NAVD88 - spec.feedMllwOffset;
+  const adjustment = -OFFSET_FROM_MLLW.NAVD88 - spec.feedMllwOffset;
   const points = station.points.map((row, index) => {
     const {t, fcst, source_twl10p:low, source_twl90p:high} = row;
     const values = [fcst, low, high];
-    if (Date.parse(t) !== issue + (index + 1) * FORECAST_HOUR_MS ||
+    if (typeof t !== "string" || Date.parse(t) !== issue + (index + 1) * hour ||
         !values.every(value => Number.isFinite(value) && Math.abs(value) < 50) || low > high) {
-      throw new Error('Invalid V41 forecast row');
+      throw new Error("Invalid forecast time or level");
     }
-    const [ft, minFt, maxFt] = values.map(value => value + datumAdjustment);
+    const [ft, minFt, maxFt] = values.map(value => value + adjustment);
     return {t, ft, minFt, maxFt};
   });
-  if (Date.parse(points.at(-1).t) !== Date.parse(station.through_utc) ||
-      Date.parse(points.at(-1).t) < now + 72 * FORECAST_HOUR_MS) throw new Error('Shared V41 forecast is incomplete');
-  return {points, issuedTime:new Date(issue).toISOString(), provider:spec.provider};
+  const end = Date.parse(points.at(-1).t);
+  if (end !== Date.parse(station.through_utc) || end < now + 72 * hour) {
+    throw new Error("Forecast is incomplete");
+  }
+  return {points, issuedTime:new Date(issue).toISOString(), provider:V41_FORECAST_PROVIDER};
 }
 
 async function fetchSharedStationForecast() {
-  try {
-    return parseSharedV41(await readSharedForecast(SHARED_V41_URL));
-  } catch (error) {
-    console.warn('Shared V41 forecast unavailable:', error.message);
-  }
-  const feed = await readSharedForecast(SHARED_PETSS_URL);
-  const issuedTime = feed?.model_time_utc;
-  const age = Date.now() - Date.parse(issuedTime);
-  const rows = feed?.stations?.[DASHBOARD_V41_STATION.petssKey]?.points;
-  if (feed?.forecast_statistic !== 'ensemble_mean' || feed.value_column !== 'TWL' || feed.datum !== 'MLLW' ||
-      !(age >= 0 && age <= 24 * FORECAST_HOUR_MS) || !Array.isArray(rows)) {
-    throw new Error('No current V41 or NOAA PETSS forecast');
-  }
-  const points = rows.filter(row => Number.isFinite(row.fcst) && Number.isFinite(Date.parse(row.t)))
-    .map(row => ({t:row.t, ft:row.fcst, minFt:row.fcst, maxFt:row.fcst}));
-  if (!(Date.parse(points.at(-1)?.t) >= Date.now() + 72 * FORECAST_HOUR_MS)) {
-    throw new Error('No current V41 or NOAA PETSS forecast');
-  }
-  return {points, issuedTime, provider:'NOAA PETSS fallback'};
+  const version = Math.floor(Date.now() / 300000);
+  return parseSharedV41(await readV41File(`${SHARED_V41_URL}?v=${version}`));
 }
-
-async function fetchPETSSForecast_MLLW(){
-  const { url, json } = await fetchFirstOkJson(PETSS_JSON_CANDIDATES);
-  let meta = null;
-  try{
-    const r = await fetch(`data/petss_meta.json?v=${Date.now()}`,{cache:"no-store",signal:AbortSignal.timeout(7000)});
-    if(r.ok) meta = await r.json();
-  }catch(e){console.warn("PETSS run metadata unavailable",e);}
-  const runDate = String(meta?.run_dir || "").match(/(\d{4})(\d{2})(\d{2})/);
-  const runHour = String(meta?.cycle || "").match(/t(\d{2})z/);
-  const issuedTime = meta?.model_time_utc ||
-    (runDate && runHour ? `${runDate[1]}-${runDate[2]}-${runDate[3]}T${runHour[1]}:00:00Z` : null) ||
-    json?.model_time_utc ||
-    json?.issued_utc ||
-    json?.fetched_utc ||
-    json?.issuedTime ||
-    null;
-
-  const ptsAll = normalizePetssJsonToPoints(json);
-  if(!ptsAll.length) throw new Error("PETSS JSON loaded but contained no usable forecast points");
-  if(Date.parse(ptsAll[ptsAll.length-1].t) <= Date.now()) throw new Error("Stored PETSS run has expired; waiting for a new NOAA run");
-
-  return { issuedTime, points: ptsAll, urlUsed: url };
-}
-
-
-
-
 
 async function fetchIV({startISO=null,endISO=null,period=null}={}){
   // Use the current USGS Water Data API for live observations. WaterServices is
@@ -4168,38 +4168,45 @@ function liveFeedLabel(){
 
 function cachedHighTideFallbackSeries({startISO=null,endISO=null}={}){
   const rows = Array.isArray(HIGH_TIDES_NAVD) ? HIGH_TIDES_NAVD : [];
-  const pts = rows
-    .map((p) => {
-      const dt = new Date(p?.t);
-      const ft = Number(p?.ft);
-      if(Number.isNaN(dt.getTime()) || !Number.isFinite(ft)) return null;
-      return { t: dt.toISOString(), ft };
-    })
-    .filter(Boolean)
-    .sort((a,b) => new Date(a.t) - new Date(b.t));
-
-  if(!pts.length) return [];
-
-  const startMs = startISO ? new Date(startISO).getTime() : NaN;
-  const endMs = endISO ? new Date(endISO).getTime() : NaN;
-  let out;
-  if(Number.isFinite(startMs) || Number.isFinite(endMs)){
-    out = pts.filter((p) => {
-      const t = new Date(p.t).getTime();
-      return Number.isFinite(t)
-        && (!Number.isFinite(startMs) || t >= startMs)
-        && (!Number.isFinite(endMs) || t <= endMs);
-    });
-  }else{
-    const recentCutoff = Date.now() - 120 * 86400000;
-    const recent = pts.filter(p => new Date(p.t).getTime() >= recentCutoff);
-    out = recent.length ? recent : pts.slice(-10);
+  // Canonical rows are newest first. Stop once we have passed the requested
+  // window instead of copying and sorting the entire archive during outages.
+  const bounded = !!(startISO || endISO);
+  const start = startISO ? Date.parse(startISO) : (bounded ? -Infinity : Date.now() - 120*86400000);
+  const end = endISO ? Date.parse(endISO) : Date.now();
+  const out = [];
+  let limitToLastTen = false;
+  for(const row of rows){
+    if(row.timeUnknown || !row.t || !Number.isFinite(row.ft)) continue;
+    const ms = Date.parse(row.t);
+    if(!Number.isFinite(ms) || ms > end) continue;
+    if(ms < start){
+      if(!bounded && !out.length) limitToLastTen = true;
+      if(!limitToLastTen || out.length >= 10) break;
+    }
+    out.push({t:row.t, ft:row.ft});
   }
+  out.reverse();
   out.isCachedHighTideFallback = true;
   return out;
 }
 
+let observationRequest;
+function recentGaugeReadings(){
+  if(!observationRequest){
+    const end = Date.now();
+    const start = Math.min(end - 86400000, Date.parse(startOfTodayLocalTZ_ISO()));
+    observationRequest = fetchObservedSeries({
+      startISO:new Date(start).toISOString(), endISO:new Date(end).toISOString()
+    }).finally(()=>{ observationRequest = null; });
+  }
+  return observationRequest;
+}
+
 async function fetchRecentObservedSeriesWithFallback(){
+  try{
+    const current = await recentGaugeReadings();
+    if(current.length) return current;
+  }catch{ /* Retry with progressively longer intervals. */ }
   const tries = ["P7D", "P30D", "P120D"];
   const errs = [];
 
@@ -4235,23 +4242,70 @@ function sameLocalDayISO(aISO, bISO){
 
 
 
+const COASTAL_ALERT_PRIORITY = {warning:3, advisory:2, watch:1};
+let lastCoastalAlerts = [];
+let coastalAlertExpiryTimer;
+
+function coastalAlertFromFeature(feature){
+  const p = feature?.properties;
+  if(typeof p?.event !== "string" || !/coastal flood/i.test(p.event)) return null;
+  const ends = Date.parse(p.ends);
+  const expires = Date.parse(p.expires);
+  // NWS message expiration can precede the expected end of the hazard.
+  const validityTimes = [ends,expires].filter(Number.isFinite);
+  const kind = p.event.match(/\b(warning|advisory|watch)\b/i)?.[1]?.toLowerCase();
+  return {
+    event:p.event,
+    priority:COASTAL_ALERT_PRIORITY[kind] ?? 0,
+    sent:Date.parse(p.sent) || 0,
+    headline:typeof p.headline === "string" ? p.headline : "",
+    displayEnd:Number.isFinite(ends) ? ends : expires,
+    validUntil:validityTimes.length ? Math.min(...validityTimes) : null
+  };
+}
+
+function renderCoastalAlerts(unavailable){
+  clearTimeout(coastalAlertExpiryTimer);
+  const now = Date.now();
+  const alert = lastCoastalAlerts.find(item=>item.validUntil === null ? !unavailable : item.validUntil > now);
+  if(!alert && !unavailable){
+    alertBanner.style.display = "none";
+    return;
+  }
+  const title = alert?.event || "Coastal flood alerts unavailable";
+  const details = [];
+  if(alert){
+    if(alert.headline) details.push(alert.headline);
+    const ends = Number.isFinite(alert.displayEnd) ? `${fmtESTFull(alert.displayEnd)} ET` : "—";
+    details.push(`Ends: ${ends}`);
+    if(unavailable) details.push("NWS alert checks unavailable. Showing the last confirmed alert.");
+    if(alert.validUntil !== null){
+      const delay = Math.min(alert.validUntil - now, 2147483647);
+      coastalAlertExpiryTimer = setTimeout(()=>renderCoastalAlerts(unavailable), delay);
+    }
+  }else{
+    details.push("The latest alert check failed.");
+  }
+  const body = details.join(" · ");
+  if(alertTitle.textContent !== title) alertTitle.textContent = title;
+  if(alertBody.textContent !== body) alertBody.textContent = body;
+  alertBanner.style.display = "block";
+}
+
 async function updateAlerts(){
   try{
     const url = `https://api.weather.gov/alerts/active?point=${ALERT_POINT.lat},${ALERT_POINT.lon}`;
     const res=await fetchWithTimeout(url,{cache:"no-store"},5000);
     if(!res.ok) throw new Error("alerts "+res.status);
     const j=await res.json();
-    const feats=j?.features||[];
-    const coastal=feats.find(f=>((f?.properties?.event||"").toLowerCase().includes("coastal flood")));
-    if(!coastal){ alertBanner.style.display="none"; return; }
-    const p=coastal.properties||{};
-    alertTitle.textContent=p.event||"Coastal Flood Alert";
-    const ends=p.ends?fmtESTFull(p.ends):(p.expires?fmtESTFull(p.expires):"—");
-    alertBody.textContent=(p.headline?p.headline+" · ":"")+"Ends: "+ends;
-    alertBanner.style.display="block";
+    if(!Array.isArray(j?.features)) throw new Error("Invalid NWS alert response");
+    lastCoastalAlerts = j.features.map(coastalAlertFromFeature).filter(Boolean)
+      .sort((a,b)=>b.priority - a.priority || b.sent - a.sent);
   }catch{
-    alertBanner.style.display="none";
+    renderCoastalAlerts(true);
+    return;
   }
+  renderCoastalAlerts(false);
 }
 
 
@@ -4264,95 +4318,119 @@ const TS_STEP_MIN = 15;
 const TS_STEP_MS  = TS_STEP_MIN * 60 * 1000;
 const TS_MAX_DELTA_FT = 0.75;
 
+function compareFeet(value, reference){
+  if(!Number.isFinite(value) || !Number.isFinite(reference)) return NaN;
+  // Cover floating-point conversion error, preserving measured precision.
+  const tolerance = 8 * Number.EPSILON * Math.max(1, Math.abs(value), Math.abs(reference));
+  const difference = value - reference;
+  return Math.abs(difference) <= tolerance ? 0 : difference < 0 ? -1 : 1;
+}
+
 function filterSpikes15Min(values, maxDeltaFt=TS_MAX_DELTA_FT){
   const out = values.slice();
   let lastGood = null;
   for(let i=0;i<out.length;i++){
     const v = out[i];
-    if(v===null || v===undefined || Number.isNaN(v)) continue;
+    if(!Number.isFinite(v)){
+      out[i] = null;
+      lastGood = null;
+      continue;
+    }
     if(lastGood===null){
       lastGood = v;
       continue;
     }
-    if(Math.abs(v - lastGood) > maxDeltaFt){
-      out[i] = null; 
-    }else{
-      lastGood = v;
+    const change = v - lastGood;
+    if(compareFeet(Math.abs(change), maxDeltaFt) > 0){
+      const next = values[i+1];
+      const direction = Math.sign(change);
+      // Keep a sustained shift. A lone jump or a quick return toward the old level is a spike.
+      const supportedByNext = Number.isFinite(next) &&
+        compareFeet(direction * (next - lastGood), maxDeltaFt) > 0 &&
+        compareFeet(direction * (v - next), maxDeltaFt) <= 0;
+      const priorChange = lastGood - out[i-2];
+      const continuesTrend = !Number.isFinite(next) && Number.isFinite(out[i-1]) && Number.isFinite(out[i-2]) &&
+        compareFeet(direction * priorChange, maxDeltaFt) > 0 &&
+        compareFeet(Math.abs(change - priorChange), maxDeltaFt) <= 0;
+      if(!supportedByNext && !continuesTrend){
+        out[i] = null;
+        continue;
+      }
     }
+    lastGood = v;
   }
   return out;
 }
 
 
 
-function resampleTo15Min_MLLW(predSeries, startISO, endISO){
-  const start = new Date(startISO).getTime();
-  const end   = new Date(endISO).getTime();
-
+function interpolateForecastLevels(predSeries, sampleTimes, includeRange=false){
   const pts = (predSeries || [])
     .map(p => ({
       t: new Date(p.t).getTime(),
-      ft: Number(p.ft)
+      ft:p.ft, minFt:p.minFt, maxFt:p.maxFt
     }))
     .filter(p => Number.isFinite(p.t) && Number.isFinite(p.ft))
     .sort((a,b) => a.t - b.t);
 
-  const labels = [];
-  const values = [];
-
-  const s0 = Math.floor(start / TS_STEP_MS) * TS_STEP_MS;
-  const e0 = Math.ceil(end   / TS_STEP_MS) * TS_STEP_MS;
-
-  if(!pts.length){
-    for(let t = s0; t <= e0; t += TS_STEP_MS){
-      labels.push(new Date(t).toISOString());
-      values.push(null);
-    }
-    return { labels, values };
-  }
-
-  const MAX_BRACKET_GAP_MS = 3 * 3600 * 1000; 
+  const hasBounds = p => Number.isFinite(p.minFt) && Number.isFinite(p.maxFt) && p.minFt <= p.maxFt;
+  const sample = (a,b,f) => {
+    const lerp = key => a[key] + f * (b[key] - a[key]);
+    const ft = lerp("ft");
+    if(!includeRange) return ft;
+    // Keep the mean's existing gap policy. Only shade between consecutive hourly bounds.
+    const range = b.t - a.t <= 3600000 && hasBounds(a) && hasBounds(b)
+      ? [lerp("minFt"), lerp("maxFt")] : null;
+    return {ft,range};
+  };
   let i = 0;
-
-  for(let t = s0; t <= e0; t += TS_STEP_MS){
-    labels.push(new Date(t).toISOString());
-
+  return sampleTimes.map(t => {
     while(i < pts.length && pts[i].t < t) i++;
-
-    if(i === 0){
-      values.push(Math.abs(pts[0].t - t) <= TS_STEP_MS ? pts[0].ft : null);
-      continue;
-    }
-
-    if(i >= pts.length){
-      values.push(
-        Math.abs(pts[pts.length - 1].t - t) <= TS_STEP_MS
-          ? pts[pts.length - 1].ft
-          : null
-      );
-      continue;
-    }
-
+    if(i < pts.length && pts[i].t === t) return sample(pts[i],pts[i],0);
+    if(i === 0 || i >= pts.length) return null;
     const p0 = pts[i - 1];
     const p1 = pts[i];
     const gap = p1.t - p0.t;
-
-    if(gap <= 0 || gap > MAX_BRACKET_GAP_MS){
-      values.push(null);
-      continue;
-    }
-
-    if(t < p0.t || t > p1.t){
-      values.push(null);
-      continue;
-    }
-
+    if(gap <= 0 || gap > 3 * 3600 * 1000) return null;
     const f = (t - p0.t) / gap;
-    values.push(p0.ft + f * (p1.ft - p0.ft));
-  }
-
-  return { labels, values };
+    return sample(p0,p1,f);
+  });
 }
+
+// Draw the interval beneath the same dataset as the dashed line, so it follows
+// its visibility, zoom, and tooltip without adding two interactive series.
+const tsForecastBandPlugin = {
+  id:"tsForecastBand",
+  beforeDatasetDraw(chart, {index}){
+    const range = chart.data.datasets[index]._forecastRange;
+    if(!range || !chart.isDatasetVisible(index)) return;
+    const {ctx, chartArea:{left,top,right,bottom}, scales:{x,y}} = chart;
+    const labels = chart.data.labels;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left,top,right-left,bottom-top);
+    ctx.clip();
+    ctx.fillStyle = "rgba(74,222,128,.28)";
+    ctx.strokeStyle = "rgba(74,222,128,.60)";
+    ctx.lineWidth = 1;
+    for(let start=0; start<range.length; start++){
+      if(!range[start]) continue;
+      let end = start;
+      while(range[end+1]) end++;
+      if(end > start && labels[end] >= x.min && labels[start] <= x.max){
+        ctx.beginPath();
+        ctx.moveTo(x.getPixelForValue(labels[start]), y.getPixelForValue(range[start][1]));
+        for(let i=start+1; i<=end; i++) ctx.lineTo(x.getPixelForValue(labels[i]), y.getPixelForValue(range[i][1]));
+        for(let i=end; i>=start; i--) ctx.lineTo(x.getPixelForValue(labels[i]), y.getPixelForValue(range[i][0]));
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      start = end;
+    }
+    ctx.restore();
+  }
+};
 
 const floodBandsPlugin = {
   id: "floodBands",
@@ -4391,7 +4469,7 @@ ctx.fillRect(left, chartArea.top, right - left, yMajor - chartArea.top);
   }
 };
 
-Chart.register(floodBandsPlugin);
+if(CHARTS_AVAILABLE) Chart.register(floodBandsPlugin);
 
 
 const tsFloodLineOverlayPlugin = {
@@ -4442,7 +4520,7 @@ const tsFloodLineOverlayPlugin = {
   }
 };
 
-Chart.register(tsFloodLineOverlayPlugin);
+if(CHARTS_AVAILABLE) Chart.register(tsFloodLineOverlayPlugin);
 
 const drawDatasetLastPlugin = {
   id: "drawDatasetLast",
@@ -4468,7 +4546,7 @@ const drawDatasetLastPlugin = {
   }
 };
 
-Chart.register(drawDatasetLastPlugin);
+if(CHARTS_AVAILABLE) Chart.register(drawDatasetLastPlugin);
 
 const annualForecastRangePlugin = {
   id: "annualForecastRange",
@@ -4600,7 +4678,7 @@ const annualForecastRangePlugin = {
   }
 };
 
-Chart.register(annualForecastRangePlugin);
+if(CHARTS_AVAILABLE) Chart.register(annualForecastRangePlugin);
 
 const mirrorRightYAxisPlugin = {
   id: "mirrorRightYAxis",
@@ -4621,7 +4699,7 @@ const mirrorRightYAxisPlugin = {
   }
 };
 
-Chart.register(mirrorRightYAxisPlugin);
+if(CHARTS_AVAILABLE) Chart.register(mirrorRightYAxisPlugin);
 
 function rightFloodAxisConfig(){
   return {
@@ -4639,11 +4717,15 @@ function chartLabels(chart){
 }
 
 function getChartZoomRange(chart){
-  const total = chartLabels(chart).length;
+  const labels = chartLabels(chart);
+  const unit = chart?.canvas?.id === "tsChart" && typeof labels[0] === "number" ? TS_STEP_MS : 1;
+  const first = unit === 1 ? 0 : labels[0] / unit;
+  const last = unit === 1 ? Math.max(first, labels.length - 1) : labels.at(-1) / unit;
+  const total = last - first + 1;
   const x = chart?.options?.scales?.x || {};
-  const min = typeof x.min === "number" ? x.min : 0;
-  const max = typeof x.max === "number" ? x.max : Math.max(0, total - 1);
-  return { min, max, total };
+  const min = typeof x.min === "number" ? x.min / unit : first;
+  const max = typeof x.max === "number" ? x.max / unit : last;
+  return { min, max, total, first, last, unit };
 }
 
 function chartMinRange(total){
@@ -4652,8 +4734,8 @@ function chartMinRange(total){
 }
 
 function isChartZoomed(chart){
-  const { min, max, total } = getChartZoomRange(chart);
-  return min > 0.01 || max < total - 1.01;
+  const { min, max, first, last } = getChartZoomRange(chart);
+  return min > first + 0.01 || max < last - 0.01;
 }
 
 function updateZoomResetButton(chart){
@@ -4663,21 +4745,21 @@ function updateZoomResetButton(chart){
 }
 
 function setChartZoomRange(chart, min, max){
-  const total = chartLabels(chart).length;
+  const { total, first, last, unit } = getChartZoomRange(chart);
   if(total < 2) return;
 
   const minRange = chartMinRange(total);
-  let nextMin = Math.max(0, Math.min(total - 1 - minRange, min));
-  let nextMax = Math.max(nextMin + minRange, Math.min(total - 1, max));
+  let nextMin = Math.max(first, Math.min(last - minRange, min));
+  let nextMax = Math.max(nextMin + minRange, Math.min(last, max));
 
-  if(nextMax > total - 1){
-    const shift = nextMax - (total - 1);
+  if(nextMax > last){
+    const shift = nextMax - last;
     nextMax -= shift;
-    nextMin = Math.max(0, nextMin - shift);
+    nextMin = Math.max(first, nextMin - shift);
   }
 
-  chart.options.scales.x.min = nextMin;
-  chart.options.scales.x.max = nextMax;
+  chart.options.scales.x.min = nextMin * unit;
+  chart.options.scales.x.max = nextMax * unit;
   chart.update("none");
   updateZoomResetButton(chart);
 }
@@ -4698,9 +4780,9 @@ function syncChartZoomToData(chart){
     return;
   }
 
-  const { min, max } = getChartZoomRange(chart);
+  const { min, max, last } = getChartZoomRange(chart);
   if(isChartZoomed(chart)){
-    setChartZoomRange(chart, min, Math.min(max, total - 1));
+    setChartZoomRange(chart, min, Math.min(max, last));
   }else{
     updateZoomResetButton(chart);
   }
@@ -4831,7 +4913,7 @@ function attachChartZoom(chart){
     if(width < 18) return false;
     const min = chartIndexFromClientX(chart, Math.min(drag.x0, drag.x1));
     const max = chartIndexFromClientX(chart, Math.max(drag.x0, drag.x1));
-    if(Math.abs(max - min) < chartMinRange(chartLabels(chart).length)) return false;
+    if(Math.abs(max - min) < chartMinRange(getChartZoomRange(chart).total)) return false;
     setChartZoomRange(chart, min, max);
     return true;
   }
@@ -4857,12 +4939,13 @@ function attachChartZoom(chart){
       state.drag = null;
       hideZoomBox();
       const pts = Array.from(state.pointers.values());
-      const { min, max } = getChartZoomRange(chart);
+      const { min, max, unit } = getChartZoomRange(chart);
       state.pinch = {
         distance:pointerDistance(pts[0], pts[1]),
         center:pointerCenterIndex(chart, pts[0], pts[1]),
         min,
-        max
+        max,
+        unit
       };
     }
   });
@@ -4877,8 +4960,8 @@ function attachChartZoom(chart){
       const dist = pointerDistance(pts[0], pts[1]);
       if(dist > 0 && state.pinch.distance > 0){
         const factor = state.pinch.distance / dist;
-        chart.options.scales.x.min = state.pinch.min;
-        chart.options.scales.x.max = state.pinch.max;
+        chart.options.scales.x.min = state.pinch.min * state.pinch.unit;
+        chart.options.scales.x.max = state.pinch.max * state.pinch.unit;
         applyChartZoom(chart, factor, state.pinch.center);
       }
       return;
@@ -5177,20 +5260,29 @@ function countEventsFromListForYear(events, year){
   return out;
 }
 
-function buildStationAnnualCountsMap(){
-  const out = new Map();
+function buildStationAnnualCountsMap(agenciesByYear){
+  const countsByYear = new Map();
+  const threshold = THRESH.NAVD88;
 
-  for(const e of (HIGH_TIDES_NAVD || [])){
-    const y = annualYearFromEvent(e);
-    if(!Number.isFinite(y)) continue;
-    if(!out.has(y)) out.set(y, { minor:0, moderate:0, major:0 });
+  for(const event of HIGH_TIDES_NAVD){
+    const year = annualYearFromEvent(event);
+    if(!Number.isFinite(year)) continue;
+    if(!countsByYear.has(year)) countsByYear.set(year, {minor:0, moderate:0, major:0});
+    const counts = countsByYear.get(year);
+    const ft = Number(event.ft);
+    if(Number.isFinite(ft)){
+      if(ft >= threshold.majorLow) counts.major++;
+      else if(ft >= threshold.moderateLow) counts.moderate++;
+      else if(ft >= threshold.minorLow) counts.minor++;
+    }
+
+    if(agenciesByYear && !event.officialCrestOverride && event.historyAgency){
+      if(!agenciesByYear.has(year)) agenciesByYear.set(year, new Set());
+      agenciesByYear.get(year).add(event.historyAgency);
+    }
   }
 
-  for(const y of out.keys()){
-    out.set(y, countEventsFromListForYear(HIGH_TIDES_NAVD, y));
-  }
-
-  return out;
+  return countsByYear;
 }
 
 function addCoverageYearValue(out, value){
@@ -5291,7 +5383,8 @@ function countEventsFromHistoryForYear(year){
 
 function buildAnnualArrays(){
   const { y: curYear } = getESTParts(new Date());
-  const countsByYear = buildStationAnnualCountsMap();
+  const agenciesByYear = new Map();
+  const countsByYear = buildStationAnnualCountsMap(agenciesByYear);
   const coverage = new Set([...stationAnnualCoverageYears, ...countsByYear.keys()]);
   const firstYear = Math.min(curYear, ...coverage);
   // Keep the complete NOAA-to-USGS timeline, including explicit no-data gaps.
@@ -5300,8 +5393,7 @@ function buildAnnualArrays(){
     .map(year => {
       const counts = countsByYear.get(year) || {minor:0, moderate:0, major:0};
       const available = coverage.has(year);
-      const agencies = new Set(HIGH_TIDES_NAVD.filter(e=>annualYearFromEvent(e) === year && !e.officialCrestOverride)
-        .map(e=>e.historyAgency));
+      const agencies = agenciesByYear.get(year) || new Set();
       return {
         year,
         minor:available ? counts.minor : null,
@@ -5382,6 +5474,14 @@ function annualPredictionBounds(year, label, value){
 }
 
 
+function annualTooltipFooter(items, total){
+  const chart = items?.[0]?.chart;
+  const year = items?.[0]?.label;
+  const label = chart?.data?.datasets?.some((_, index)=>!chart.isDatasetVisible(index)) ? "Visible total" : "Total";
+  const count = annualPredictionLookup.has(Number(year)) ? `${total.toFixed(2)} expected` : Math.floor(total);
+  return [`${label}: ${count} flooding high ${count === 1 ? "tide" : "tides"}`];
+}
+
 function ensureAnnual(){
   if(annualChart) return;
 
@@ -5442,22 +5542,20 @@ function ensureAnnual(){
               const v = ctx.parsed?.y;
               if (!Number.isFinite(v)) return null;
               const year = ctx.label;
-              const value = Math.floor(v);
-              const bounds = annualPredictionBounds(year, ctx.dataset.label, value);
+              if(!annualPredictionLookup.has(Number(year))) return "";
+              const value = `${v.toFixed(2)} expected`;
+              const bounds = annualPredictionBounds(year, ctx.dataset.label, v);
               return bounds
-                ? `${ctx.dataset.label}: ${value} floods (${bounds.low} - ${bounds.high} floods)`
-                : `${ctx.dataset.label}: ${value} floods`;
+                ? `${ctx.dataset.label}: ${value} flooding high tides (${bounds.low} - ${bounds.high} flooding high tides)`
+                : `${ctx.dataset.label}: ${value} flooding high tides`;
             },
-         footer: (items) => {
-  const total = (items || [])
-    .reduce((sum, it) => {
-      const v = it.parsed?.y;
-      return sum + (Number.isFinite(v) ? v : 0);
-    }, 0);
-
-  return [`Total: ${Math.floor(total)} floods`];
-}
-
+            footer: (items) => {
+              const total = (items || []).reduce((sum, item) => {
+                const v = item.parsed?.y;
+                return sum + (Number.isFinite(v) ? v : 0);
+              }, 0);
+              return annualTooltipFooter(items,total);
+            }
           }
         }
       },
@@ -5485,11 +5583,14 @@ function ensureAnnual(){
     }
   });
 
+  globalThis.shorelyInstallChartLegend?.(annualChart);
   attachChartZoom(annualChart);
+  if(ANNUAL_VIEW !== "total") applyFloodStageView(annualChart, ANNUAL_VIEW);
 }
 
 
 function renderAnnual(){
+  if(!CHARTS_AVAILABLE) return;
   ensureAnnual();
 
   annualChart.data.labels = YEARS;
@@ -5501,7 +5602,6 @@ function renderAnnual(){
   annualChart.data.datasets[2].backgroundColor = annualColors("major");
 
   annualChart.update();
-  applyAnnualView();
   syncChartZoomToData(annualChart);
 }
 
@@ -5509,23 +5609,6 @@ function renderAnnual(){
 
 function compactTimeLabel(iso){
   return fmtESTTime(iso).replace(":00", "").replace(" AM", "a").replace(" PM", "p");
-}
-
-function buildDailyTickCallbackSkipFirstDay(labels){
-  return function(value){
-    const numericValue = Number(value);
-    const idx = Number.isFinite(numericValue) ? Math.round(numericValue) : 0;
-    const iso = labels?.[idx] || (typeof this?.getLabelForValue === "function" ? this.getLabelForValue(value) : null);
-    if(!iso) return "";
-
-    const d = new Date(iso);
-    if(Number.isNaN(d.getTime())) return "";
-
-    const prevIso = labels?.[idx - 1] || "";
-    const currentDay = fmtESTDay(iso);
-    const prevDay = prevIso ? fmtESTDay(prevIso) : "";
-    return idx === 0 ? "" : (currentDay !== prevDay ? currentDay : "");
-  };
 }
 
 function maxTsDateTicks(){
@@ -5538,19 +5621,60 @@ function maxTsDateTicks(){
   return 12;
 }
 
+function nearbyThresholdsForRange(thresholds, dataMin, dataMax){
+  const finite = thresholds.filter(v => Number.isFinite(v)).sort((a, b) => a - b);
+  if(!Number.isFinite(dataMin) || !Number.isFinite(dataMax)) return finite;
+  const low = dataMin - 0.5;
+  const high = dataMax + 0.75;
+  const nearby = finite.filter(v => v >= low && v <= high);
+  if(nearby.length){
+    const nextUpper = finite.find(v => v > high);
+    if(Number.isFinite(nextUpper)) nearby.push(nextUpper);
+  }
+  return [...new Set(nearby)].sort((a, b) => a - b);
+}
+
 function applyTsDateAxis(labels){
   if(!tsChart?.options?.scales?.x) return;
 
   const x = tsChart.options.scales.x;
+  x.type = "linear";
+  x.bounds = "data";
+  x.suggestedMin = labels[0];
+  x.suggestedMax = labels.at(-1);
+  x.afterBuildTicks = scale => {
+    if(!Number.isFinite(scale.min) || !Number.isFinite(scale.max)) return;
+    const spanHours = (scale.max - scale.min) / HOUR_MS;
+    const tickTimes = [];
+    if(spanHours <= 30){
+      const hoursPerTick = spanHours / maxTsDateTicks();
+      const step = ([1, 2, 3, 6].find(hours => hours >= hoursPerTick) || 6) * HOUR_MS;
+      for(let t=Math.ceil(scale.min / step)*step; t <= scale.max; t+=step) tickTimes.push(t);
+    }else{
+      const { y, m, d } = getESTParts(new Date(scale.min));
+      for(let day=d; ; day++){
+        const t = Date.parse(zonedTimeToUtcISO(y, m, day));
+        if(t > scale.max) break;
+        if(t >= scale.min) tickTimes.push(t);
+      }
+    }
+    scale.ticks = tickTimes.map(value => ({value}));
+  };
   x.ticks = {
     ...(x.ticks || {}),
     color:"rgba(169,182,211,.9)",
     autoSkip:false,
-    maxTicksLimit:20,
     maxRotation:0,
     minRotation:0,
     padding:8,
-    callback:buildDailyTickCallbackSkipFirstDay(labels)
+    callback(value, index, ticks){
+      const shortRange = this.max - this.min <= 30 * HOUR_MS;
+      if(!shortRange) return fmtESTDay(value);
+      const day = fmtESTDay(value);
+      return index === 0 || day !== fmtESTDay(ticks[index - 1].value)
+        ? `${day} ${compactTimeLabel(value)}`
+        : compactTimeLabel(value);
+    }
   };
 
   x.grid = {
@@ -5576,41 +5700,14 @@ window.addEventListener("resize", ()=>{
 
 
 function ensureTsChart(){
-  if(tsChart) return;
+  if(tsChart || !CHARTS_AVAILABLE) return;
 
   tsChart = new Chart($("tsChart"),{
     type:"line",
+    plugins:[tsForecastBandPlugin],
     data:{
       labels:[],
-      datasets:[
-        {
-          label:"Observed",
-          data:[],
-          borderWidth:2,
-          pointRadius:0,
-          pointHoverRadius:0,
-          pointHitRadius:0,
-          tension:0.25,
-          spanGaps:false, 
-          borderColor:"rgba(45,212,191,.9)"
-        },
-        {
-          label:"Forecast",
-          data:[],
-          borderWidth:2,
-          pointRadius:0,
-          pointHoverRadius:0,
-          pointHitRadius:0,
-          tension:0.25,
-          spanGaps:true,
-
-          
-          borderDash:[8,6],
-          borderDashOffset:0,
-
-          borderColor:"rgba(45,212,191,.9)"
-        }
-      ]
+      datasets:[tsObservedDataset([])]
     },
     options:{
       responsive:true,
@@ -5634,7 +5731,7 @@ function ensureTsChart(){
               const idx = items?.[0]?.dataIndex;
               if(idx == null) return "";
               const iso = tsChart?.data?.labels?.[idx];
-              return iso ? fmtESTFull(iso) : "";
+              return iso != null ? fmtESTFull(iso) : "";
             },
             label:(ctx)=>{
               const v = ctx.parsed?.y;
@@ -5642,6 +5739,12 @@ function ensureTsChart(){
 
               const ds = ctx.dataset || {};
               const i = ctx.dataIndex;
+
+              const bounds = ds._forecastRange?.[i];
+              if(bounds){
+                return [`Forecast: ${v.toFixed(2)} ${unitText()}`,
+                  `P10–P90: ${bounds[0].toFixed(2)} – ${bounds[1].toFixed(2)} ${unitText()}`];
+              }
 
               if(ds._kind === "seasonalHighs"){
                 const adj = Number(ds._adjFt?.[i]);
@@ -5693,6 +5796,9 @@ function ensureTsChart(){
   });
 
   attachChartZoom(tsChart);
+  if(window.shorelyInstallChartLegend){
+    window.shorelyInstallChartLegend(tsChart);
+  }
 }
 
 
@@ -5855,9 +5961,11 @@ async function fetchNOAAHiloHighsChunked({ station, startDate, endDate, datum="M
 }
 
 function seaLevelSeasonalCycleByMonth(){
+  // Flood forecasts need the unadjusted local cycle. Compute it once per snapshot.
+  const state = SEA_LEVEL_STATE;
+  if(state?.seasonalCycle) return state.seasonalCycle;
   const out = new Array(12).fill(0);
   const counts = new Array(12).fill(0);
-  const state = SEA_LEVEL_STATE;
   if(!state?.relative?.length) return out;
 
   for(const r of state.relative){
@@ -5876,7 +5984,8 @@ function seaLevelSeasonalCycleByMonth(){
 
   for(let i=0;i<12;i++) out[i] = counts[i] ? out[i] / counts[i] : 0;
   const mean = out.reduce((s,v)=>s+v,0) / 12;
-  return out.map(v => v - mean);
+  state.seasonalCycle = out.map(v => v - mean);
+  return state.seasonalCycle;
 }
 
 function seasonalOffsetForISO(iso){
@@ -6052,7 +6161,7 @@ function currentAnnualForecastInfo(year){
 }
 
 function formatForecastPlusMinus(ds){
-  const year = ds?._forecastYear || new Date().getFullYear();
+  const year = ds?._forecastYear || getESTParts(new Date()).y;
   const meanNumber = Number(ds?._forecastMean);
   const mean = formatFloodStat(meanNumber);
   const minus = Number(ds?._forecastMinus);
@@ -6071,18 +6180,24 @@ function formatForecastPlusMinus(ds){
 }
 
 
+function isIsolatedTimeseriesPoint({dataset, dataIndex}){
+  const values = dataset.data || [];
+  return Number.isFinite(values[dataIndex]) &&
+    !Number.isFinite(values[dataIndex-1]) && !Number.isFinite(values[dataIndex+1]);
+}
+
 function tsObservedDataset(data, {cachedHighs=false}={}){
   return {
     label: cachedHighs ? "Observed highs (cached)" : "Observed",
     data:data || [],
     borderWidth: cachedHighs ? 0 : 3,
-    pointRadius: cachedHighs ? 4.6 : 0,
-    pointHoverRadius: cachedHighs ? 6.4 : 0,
-    pointHitRadius: cachedHighs ? 10 : 0,
-    tension:0.25,
+    pointRadius: cachedHighs ? 4.6 : context => isIsolatedTimeseriesPoint(context) ? 3 : 0,
+    pointHoverRadius: cachedHighs ? 6.4 : context => isIsolatedTimeseriesPoint(context) ? 4 : 0,
+    pointHitRadius: cachedHighs ? 10 : context => isIsolatedTimeseriesPoint(context) ? 7 : 0,
+    tension:0,
     spanGaps:false,
     showLine: !cachedHighs,
-    pointStyle: cachedHighs ? "circle" : "line",
+    pointStyle:"circle",
     borderColor: cachedHighs ? "rgba(234,240,255,.86)" : "rgba(45,212,191,.9)",
     backgroundColor: cachedHighs ? "rgba(234,240,255,.92)" : "rgba(45,212,191,.9)",
     pointBackgroundColor: cachedHighs ? "rgba(234,240,255,.92)" : "rgba(45,212,191,.9)",
@@ -6096,12 +6211,15 @@ function tsPredictedDataset(data, label="Forecast", color="rgba(45,212,191,.9)",
     label,
     data:data || [],
     borderWidth:width,
-    pointRadius:0,
-    pointHoverRadius:0,
+    pointRadius:context=>isIsolatedTimeseriesPoint(context) ? 3 : 0,
+    pointHoverRadius:context=>isIsolatedTimeseriesPoint(context) ? 4 : 0,
     pointHitRadius:0,
-    tension:0.25,
-    spanGaps:true,
-    pointStyle:"line",
+    tension:0,
+    spanGaps:false,
+    pointStyle:"circle",
+    pointBackgroundColor:color,
+    pointBorderColor:color,
+    pointBorderWidth:1,
     borderDash:[9,5],
     borderDashOffset:0,
     borderColor:color
@@ -6227,78 +6345,68 @@ function updateTsAnnualForecastChartFromState(){
 }
 
 
-function updateTsChartFromState(){
-  const endISO = nowISO();
-  const startObsISO = new Date(new Date(endISO).getTime() - 24*3600*1000).toISOString();
-
-  const lastObsT = (STATE.obs24Navd && STATE.obs24Navd.length)
-    ? STATE.obs24Navd[STATE.obs24Navd.length - 1].t
-    : endISO;
-
-  const lastObsMs = new Date(lastObsT).getTime();
-  const predStartMs = floorToHourMs(lastObsMs) + HOUR_MS;
-  const predStartISO = new Date(predStartMs).toISOString();
-  const predEndISO   = new Date(predStartMs + 72*3600*1000).toISOString();
-  const predEndMs    = new Date(predEndISO).getTime();
-  const chartEndISO  = TS_ANNUAL_FORECAST_ENABLED ? predEndISO : endISO;
-
-  const labels = build15MinLabels(startObsISO, chartEndISO);
-
+function buildTimeseriesSamples(nowMs, observations, forecast, forecastEnabled, cachedHighs){
+  const obsStartMs = nowMs - 24*HOUR_MS;
+  const forecastEndMs = nowMs + 72*HOUR_MS;
   const obsMap = new Map();
-  for(const p of (STATE.obs24Navd || [])){
-    const t = new Date(p.t).getTime();
-    const ft = Number(p.ft);
-    if(!Number.isFinite(t) || !Number.isFinite(ft)) continue;
-    const snapped = Math.round(t/TS_STEP_MS)*TS_STEP_MS;
-    obsMap.set(snapped, ft);
+  for(const p of observations){
+    const t = Date.parse(p.t);
+    const ft = p.ft;
+    if(!Number.isFinite(t) || !Number.isFinite(ft) || t < obsStartMs || t > nowMs) continue;
+    obsMap.set(t, toDisplayFtFromNavd(ft));
   }
 
-  const obsValsDisplay = labels.map(iso=>{
-    const t = new Date(iso).getTime();
-    const v = obsMap.has(t) ? obsMap.get(t) : null;
-    return (v==null) ? null : toDisplayFtFromNavd(v);
-  });
-
-  const obsFiltered = filterSpikes15Min(
-    obsValsDisplay.map(v => (Number.isFinite(v) ? v : null)),
-    TS_MAX_DELTA_FT
-  );
-
-  const forecastValuesDisplay = field => {
-    const raw = (STATE.pred72Mllw || [])
-      .map(p => ({t:p.t, ft:Number(p[field])}))
-      .filter(p=>{
-        const tMs = Date.parse(p.t);
-        return p.t && Number.isFinite(p.ft) && Number.isFinite(tMs)
-          && tMs >= predStartMs && tMs <= predEndMs;
-      });
-    const resampled = resampleTo15Min_MLLW(raw, predStartISO, predEndISO);
-    const values = new Map();
-    for(let i=0;i<resampled.labels.length;i++){
-      const ms = Date.parse(resampled.labels[i]);
-      const ft = resampled.values[i];
-      if(Number.isFinite(ms) && Number.isFinite(ft)) values.set(ms, ft);
+  const observedTimes = [...obsMap.keys()].sort((a,b) => a-b);
+  const timeline = new Set([obsStartMs, ...observedTimes, nowMs]);
+  for(let index=1; index<observedTimes.length; index++){
+    const before = observedTimes[index-1], after = observedTimes[index];
+    if(after - before > TS_STEP_MS) timeline.add(Math.round((before + after) / 2));
+  }
+  if(forecastEnabled){
+    timeline.add(forecastEndMs);
+    for(let t=Math.ceil(nowMs/TS_STEP_MS)*TS_STEP_MS; t<forecastEndMs; t+=TS_STEP_MS) timeline.add(t);
+    for(const point of forecast){
+      const t = Date.parse(point.t);
+      if(t >= nowMs && t <= forecastEndMs) timeline.add(t);
     }
-    return labels.map(iso=>{
-      const t = Date.parse(iso);
-      if(t < predStartMs || t > predEndMs) return null;
-      const mllw = values.get(t);
-      return Number.isFinite(mllw) ? toDisplayFtFromMllw(mllw) : null;
+  }
+  const labels = [...timeline].sort((a,b) => a-b);
+  const obsValues = labels.map(t => obsMap.get(t) ?? null);
+  const obsFiltered = cachedHighs ? obsValues : filterSpikes15Min(obsValues);
+  const predValsDisplay = new Array(labels.length).fill(null);
+  let forecastRange = null;
+  if(forecastEnabled && forecast.length){
+    const first = labels.indexOf(nowMs);
+    const samples = interpolateForecastLevels(forecast, labels.slice(first), true);
+    samples.forEach((sample,i)=>{
+      if(!sample) return;
+      predValsDisplay[first+i] = toDisplayFtFromMllw(sample.ft);
+      if(sample.range){
+        forecastRange ??= new Array(labels.length).fill(null);
+        forecastRange[first+i] = sample.range.map(ft => toDisplayFtFromMllw(ft));
+      }
     });
-  };
-  const predMinValsDisplay = forecastValuesDisplay("minFt");
-  const predValsDisplay = forecastValuesDisplay("ft");
-  const predMaxValsDisplay = forecastValuesDisplay("maxFt");
+  }
+  return {labels, obsFiltered, predValsDisplay, forecastRange};
+}
 
-
-
-
+function updateTsChartFromState(nowMs=Date.now()){
+  const {labels, obsFiltered, predValsDisplay, forecastRange} = buildTimeseriesSamples(
+    nowMs, STATE.obs24Navd || [], STATE.pred72Mllw || [],
+    TS_ANNUAL_FORECAST_ENABLED, !!STATE.obs24CachedHighs
+  );
   ensureTsChart();
+  if(!tsChart) return;
   styleTsLegendAsLines();
   tsChart.data.labels = labels;
   const tsDatasets = [tsObservedDataset(obsFiltered, {cachedHighs: !!STATE.obs24CachedHighs})];
   if(TS_ANNUAL_FORECAST_ENABLED){
-    tsDatasets.push(tsPredictedDataset(predValsDisplay, "Forecast", "rgba(45,212,191,.95)", 3));
+    const forecast = tsPredictedDataset(predValsDisplay, "Forecast", "rgba(45,212,191,.95)", 3);
+    forecast._forecastRange = forecastRange;
+    tsDatasets.push(forecast);
+  }
+  for(const [index, dataset] of tsDatasets.entries()){
+    if(tsChart.data.datasets?.[index] && !tsChart.isDatasetVisible(index)) dataset.hidden = true;
   }
   tsChart.data.datasets = tsDatasets;
 
@@ -6309,11 +6417,19 @@ function updateTsChartFromState(){
 
   const {minor, moderate, major} = thresholdsDisplay();
   const requiredMajorHeadroomFt = Number.isFinite(major) ? major + 1 : null;
-  const ys = [
+  const plottedYs = [
     ...obsFiltered,
-    ...(TS_ANNUAL_FORECAST_ENABLED ? predValsDisplay : [])
+    ...(TS_ANNUAL_FORECAST_ENABLED ? predValsDisplay : []),
+    ...(forecastRange?.flat() || [])
   ].filter(v => Number.isFinite(v));
-  ys.push(minor, moderate, major);
+  const thresholds = [minor, moderate, major].filter(v => Number.isFinite(v));
+  const dataMin = plottedYs.length ? Math.min(...plottedYs) : Math.min(...thresholds);
+  const dataMax = plottedYs.length ? Math.max(...plottedYs) : Math.max(...thresholds);
+  let ys = [
+    ...plottedYs,
+    ...nearbyThresholdsForRange(thresholds, dataMin, dataMax)
+  ];
+  if(!ys.length) ys = thresholds;
 
   let yMin = Math.min(...ys);
   let yMax = Math.max(...ys);
@@ -6333,25 +6449,17 @@ function updateTsChartFromState(){
   tsChart.options.scales.y.ticks.precision = 0;
   tsChart.options.scales.y.ticks.callback = value => Number(value).toFixed(0);
 
-  delete tsChart.options.scales.x.min;
-  delete tsChart.options.scales.x.max;
   tsChart.update("none");
   syncChartZoomToData(tsChart);
   stabilizeTsChartLayout();
 }
 
-
-
-
-
-
-
-
-
-
-
 let seaLevelChart = null;
 let SEA_LEVEL_STATE = null;
+let SEA_LEVEL_REFRESH_IN_FLIGHT = null;
+let SEA_LEVEL_BACKFILL = null;
+let SEA_LEVEL_PROVIDER_RETRY_AT = 0;
+const SEA_LEVEL_SERIES_VISIBILITY = new Map();
 
 function renderSeaLevelProjectionControls(){
   if(seaLevelProjectionToggle){
@@ -6379,7 +6487,7 @@ function hookSeaLevelControls(){
 }
 
 function seaLevelNumber(v){
-  const n = Number(v);
+  const n = dashboardGaugeNumber(v);
   return Number.isFinite(n) ? n : null;
 }
 
@@ -6388,7 +6496,8 @@ function normalizeSeaLevelPoint(row){
   const t = row.t || row.date || row.datetime || row.time || row.month;
   const ft = seaLevelNumber(row.ft ?? row.navd88 ?? row.value ?? row.mean ?? row.meanFt ?? row.waterLevel);
   if(!t || !Number.isFinite(ft)) return null;
-  const month = row.month || monthKeyFromDate(t) || String(t).slice(0, 7);
+  const month = row.month || monthKeyFromDate(t);
+  if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return null;
   const days = row.days == null ? null : seaLevelNumber(row.days);
   return { t:String(t), month:String(month), ft, days:Number.isFinite(days) ? days : null };
 }
@@ -6409,9 +6518,11 @@ function normalizeSeaLevelJson(json){
     Array.isArray(json) ? json :
     [];
   const monthly = monthlyRaw.map(normalizeSeaLevelPoint).filter(Boolean);
-  const daily = dailyRaw.map(normalizeSeaLevelPoint).filter(Boolean);
+  // Daily values are only used to rebuild a missing monthly series.
+  const daily = monthly.length ? [] : dailyRaw.map(normalizeSeaLevelPoint).filter(Boolean);
   const regression = normalizeSeaLevelRegression(json?.regression);
-  return { monthly, daily, regression, updated:json?.updated || json?.updated_utc || json?.fetched_utc || null };
+  return { monthly, daily, regression, station:json?.station || null, datum:json?.datum || null,
+    updated:json?.updated || json?.updated_utc || json?.fetched_utc || null };
 }
 
 function monthKeyFromDate(t){
@@ -6428,9 +6539,13 @@ function decimalYearFromMonth(key){
 
 function computeMonthlySeaLevel(points){
   const byMonth = new Map();
+  const countedDays = new Set();
   for(const p of points){
-    const key = monthKeyFromDate(p.t);
-    if(!key) continue;
+    // Daily means are labeled by the gauge's local calendar date.
+    const day = p.t.slice(0,10);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(day)) || countedDays.has(day)) continue;
+    countedDays.add(day);
+    const key = day.slice(0,7);
     if(!byMonth.has(key)) byMonth.set(key, { month:key, sum:0, count:0 });
     const rec = byMonth.get(key);
     rec.sum += p.ft;
@@ -6457,12 +6572,18 @@ function filterSeaLevelMonthlyQuality(monthly){
   });
 }
 
-function relativeSeaLevelSeries(monthly){
-  if(!monthly.length) return null;
+function validSeaLevelMonths({monthly, daily}){
+  return filterSeaLevelMonthlyQuality(monthly.length ? monthly : computeMonthlySeaLevel(daily))
+    .sort((a,b)=>a.month.localeCompare(b.month));
+}
+
+function seaLevelBaseline(monthly){
   const baseRows = monthly.filter(r => r.month.startsWith("2000-"));
   const baseSet = baseRows.length >= 6 ? baseRows : monthly.slice(0, Math.min(12, monthly.length));
-  const base = baseSet.reduce((sum, r)=>sum + r.ft, 0) / Math.max(1, baseSet.length);
-  return monthly.map(r => ({ month:r.month, relFt:r.ft - base, ft:r.ft }));
+  return {
+    ft:baseSet.reduce((sum, r)=>sum + r.ft, 0) / baseSet.length,
+    label:baseRows.length >= 6 ? "2000 mean" : `${baseSet[0].month}–${baseSet.at(-1).month} mean`
+  };
 }
 
 function seaLevelLinearRegression(pts){
@@ -6491,22 +6612,28 @@ function seaLevelRegression(series){
       };
     })
     .filter(p => Number.isFinite(p.x) && Number.isFinite(p.y) && p.monthNumber >= 1 && p.monthNumber <= 12);
-  const raw = seaLevelLinearRegression(pts);
-  if(!raw) return null;
-  const seasonal = {};
-  for(let month = 1; month <= 12; month++){
-    const vals = pts
-      .filter(p => p.monthNumber === month)
-      .map(p => p.y - (raw.intercept + raw.slope * p.x));
-    seasonal[String(month).padStart(2, "0")] = vals.length ? vals.reduce((s,v)=>s+v,0) / vals.length : 0;
+  // Estimate the trend from changes within the same calendar month across years.
+  // A short or sparse record cannot establish a recurring annual cycle.
+  const groups = Array.from({length:12}, ()=>({x:0, y:0, n:0}));
+  for(const p of pts){
+    const g = groups[p.monthNumber - 1];
+    g.x += p.x;
+    g.y += p.y;
+    g.n++;
   }
-  const adjusted = pts.map(p => ({ x:p.x, y:p.y - seasonal[String(p.monthNumber).padStart(2, "0")] }));
-  const reg = seaLevelLinearRegression(adjusted) || raw;
+  if(groups.some(g => g.n < 2)) return null;
+  const reg = seaLevelLinearRegression(pts.map(p => {
+    const g = groups[p.monthNumber - 1];
+    return { x:p.x - g.x/g.n, y:p.y - g.y/g.n };
+  }));
+  if(!reg) return null;
+  const levels = groups.map(g => (g.y - reg.slope * g.x) / g.n);
+  const intercept = levels.reduce((sum,v)=>sum+v,0) / 12;
+  const seasonal = Object.fromEntries(levels.map((v,i)=>[String(i+1).padStart(2,"0"), v - intercept]));
   return {
     ...reg,
-    annualFt:reg.slope,
+    intercept,
     method:"deseasonalized_monthly_mean_linear_regression",
-    rawRegression:raw,
     seasonalAdjustmentsFt:seasonal
   };
 }
@@ -6542,10 +6669,15 @@ function seaLevelScenarioColor(id){
 }
 
 function buildSeaLevelDatasets(labels, state){
-  const observedByMonth = new Map(state.relative.map(r => [r.month, r.relFt]));
+  // Keep raw measurements intact for historical flood calculations. The chart
+  // uses the same calendar-month offsets as the fitted trend, exactly once.
+  const offsets = state.regression?.seasonalAdjustmentsFt;
+  const observedByMonth = new Map(state.relative.map(r => [
+    r.month, r.relFt - (offsets?.[r.month.slice(5,7)] ?? 0)
+  ]));
   const lastObservedMonth = state.relative[state.relative.length - 1]?.month || "";
   const datasets = [{
-    label:"Monthly mean sea level",
+    label:offsets ? "Seasonally adjusted sea level" : "Monthly sea level",
     data:labels.map(m => observedByMonth.has(m) ? observedByMonth.get(m) : null),
     borderColor:"rgba(45,212,191,.95)",
     backgroundColor:"rgba(45,212,191,.95)",
@@ -6601,7 +6733,7 @@ function buildSeaLevelDatasets(labels, state){
 
   if(historicalTrendDataset) datasets.push(historicalTrendDataset);
 
-  const base2020 = state.regression.intercept + state.regression.slope * SEA_LEVEL_RSLR_PROJECTIONS.originYear;
+  const scenarioBaseline = state.regression.intercept + state.regression.slope * SEA_LEVEL_RSLR_PROJECTIONS.originYear;
   for(const scenario of SEA_LEVEL_RSLR_PROJECTIONS.scenarios){
     if(scenario.id === "Baseline") continue;
     datasets.push({
@@ -6609,7 +6741,7 @@ function buildSeaLevelDatasets(labels, state){
       data:labels.map(m => {
         const x = decimalYearFromMonth(m);
         const ft = rslrFtForDecimalYear(scenario, x);
-        return ft === null ? null : base2020 + ft;
+        return ft === null ? null : scenarioBaseline + ft;
       }),
       borderColor:seaLevelScenarioColor(scenario.id),
       backgroundColor:seaLevelScenarioColor(scenario.id),
@@ -6648,6 +6780,8 @@ function renderSeaLevelStats(state){
 function renderSeaLevelChart(){
   if(!SEA_LEVEL_STATE) return;
   const state = SEA_LEVEL_STATE;
+  renderSeaLevelStats(state);
+  if(typeof window.Chart !== "function") return;
   const lastMonth = state.relative[state.relative.length - 1]?.month;
   const startMonth = state.relative[0]?.month;
   if(!lastMonth || !startMonth) return;
@@ -6679,7 +6813,7 @@ function renderSeaLevelChart(){
           label:(ctx)=>{
             const v = ctx.parsed?.y;
             if(!Number.isFinite(v)) return null;
-            return `${ctx.dataset.label}: ${v.toFixed(2)} ft vs 2000`;
+            return `${ctx.dataset.label}: ${v.toFixed(2)} ft vs ${state.baseline.label}`;
           }
         }
       }
@@ -6711,23 +6845,57 @@ function renderSeaLevelChart(){
 
   const canvas = $("seaLevelChart");
   if(!canvas) return;
-  if(seaLevelChart) seaLevelChart.destroy();
+  if(seaLevelChart){
+    if(isChartZoomed(seaLevelChart)){
+      const oldRange = getChartZoomRange(seaLevelChart);
+      const firstMonth = seaLevelChart.data.labels[Math.floor(oldRange.min)];
+      const lastMonth = seaLevelChart.data.labels[Math.ceil(oldRange.max)];
+      const min = labels.findIndex(month=>month >= firstMonth);
+      const max = labels.findLastIndex(month=>month <= lastMonth);
+      if(min >= 0 && max > min){
+        options.scales.x.min = min;
+        options.scales.x.max = max;
+      }
+    }
+    // Labels identify the observed, trend and scenario series across rebuilds.
+    seaLevelChart.data.datasets.forEach((dataset,index)=>{
+      SEA_LEVEL_SERIES_VISIBILITY.set(dataset.label,seaLevelChart.isDatasetVisible(index));
+    });
+    seaLevelChart.destroy();
+  }
+  datasets.forEach(dataset=>{
+    if(SEA_LEVEL_SERIES_VISIBILITY.has(dataset.label)){
+      dataset.hidden = !SEA_LEVEL_SERIES_VISIBILITY.get(dataset.label);
+    }
+  });
   seaLevelChart = new Chart(canvas.getContext("2d"), { type:"line", data, options });
   if(window.shorelyInstallChartLegend){
     window.shorelyInstallChartLegend(seaLevelChart);
   }
   attachChartZoom(seaLevelChart);
-  renderSeaLevelStats(state);
 }
 
 async function fetchSeaLevelJson(){
   const errs = [];
   for(const u of SEA_LEVEL_JSON_PATH_CANDIDATES){
     try{
-      const res = await fetch(`${u}?v=${Date.now()}`, { cache:"no-store" });
+      const res = await fetchWithTimeout(u, { cache:"no-cache" }, 8000);
       if(!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      return { url:u, json };
+      const normalized = normalizeSeaLevelJson(await res.json());
+      const {station, datum} = normalized;
+      if(station !== null){
+        const id = String(station);
+        const expectedDatum = GAUGE_TYPE !== "NOAA" && id === String(USGS_SITE) ? "NAVD88" :
+          NOAA_SEA_LEVEL_STATION_CANDIDATES.some(candidate=>String(candidate) === id) ? "MSL" : null;
+        if(!expectedDatum || (datum !== null && datum !== expectedDatum)){
+          throw new Error("Sea-level cache does not match a configured station and datum");
+        }
+      }else if(datum !== null && !["NAVD88", "MSL"].includes(datum)){
+        throw new Error("Sea-level cache has an unsupported datum");
+      }
+      const monthly = validSeaLevelMonths(normalized);
+      if(!monthly.length) throw new Error("Sea-level cache has no usable monthly values");
+      return { url:u, normalized, monthly };
     }catch(e){
       errs.push(`${u} (${e?.message || e})`);
     }
@@ -6735,23 +6903,32 @@ async function fetchSeaLevelJson(){
   throw new Error(errs.join(" | "));
 }
 
-async function fetchUSGSDailySeaLevel(){
+async function fetchUSGSDailySeaLevel(startDate="2000-01-01", endDate=null){
   const url = new URL("https://waterservices.usgs.gov/nwis/dv/");
   url.searchParams.set("format","json");
   url.searchParams.set("sites",USGS_SITE);
   url.searchParams.set("parameterCd",USGS_PARAM_PRIMARY);
   url.searchParams.set("statCd","00003");
-  url.searchParams.set("startDT","2000-01-01");
+  url.searchParams.set("startDT",startDate);
+  if(endDate) url.searchParams.set("endDT",endDate);
   url.searchParams.set("siteStatus","all");
-  const res = await fetchWithTimeout(url.toString(), { cache:"no-store" }, 8000);
+  // Backfills run after the local chart renders. Allow a slow provider to
+  // complete without delaying the fallback when the local cache is unavailable.
+  const res = await fetchWithTimeout(url.toString(), { cache:"no-store" }, endDate ? 20000 : 8000);
   if(!res.ok) throw new Error("USGS daily sea level failed " + res.status);
   const json = await res.json();
-  const ts = json?.value?.timeSeries?.[0];
+  const timeSeries = json?.value?.timeSeries || [];
+  const ts = timeSeries.find(series=>
+    series?.sourceInfo?.siteCode?.some(code=>String(code.value) === String(USGS_SITE)) &&
+    series?.variable?.variableCode?.some(code=>String(code.value) === String(USGS_PARAM_PRIMARY)) &&
+    series.variable.unit?.unitCode === "ft"
+  );
   const series = ts?.values?.[0]?.value || [];
   return series
     .filter(p => p && Number.isFinite(Date.parse(p.dateTime)))
     .map(p => ({ t:p.dateTime, ft:dashboardGaugeNumber(p.value, ts?.variable?.noDataValue) }))
-    .filter(p => Number.isFinite(p.ft) && Math.abs(p.ft) < 100);
+    .filter(p => Number.isFinite(p.ft) && Math.abs(p.ft) < 100 &&
+      (!endDate || (p.t.slice(0,10) >= startDate && p.t.slice(0,10) <= endDate)));
 }
 
 async function fetchNOAAMonthlySeaLevel(){
@@ -6772,6 +6949,9 @@ async function fetchNOAAMonthlySeaLevel(){
       if(!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if(json?.error?.message) throw new Error(json.error.message);
+      if(json?.metadata?.id != null && String(json.metadata.id) !== station){
+        throw new Error("NOAA monthly means are for a different station");
+      }
       const rows = Array.isArray(json?.data) ? json.data : [];
       const points = rows
         .map(r => {
@@ -6779,7 +6959,7 @@ async function fetchNOAAMonthlySeaLevel(){
           const y = dashboardGaugeNumber(r.year), m = dashboardGaugeNumber(r.month), ft = dashboardGaugeNumber(r.MSL);
           if(!Number.isInteger(y) || y < 1 || y > 9999 || !Number.isInteger(m) || m < 1 || m > 12 || !Number.isFinite(ft) || Math.abs(ft) >= 100) return null;
           const month = `${String(y).padStart(4,"0")}-${String(m).padStart(2,"0")}`;
-          return { t:`${month}-15T00:00:00Z`, month, ft };
+          return { t:`${month}-15T00:00:00Z`, month, ft, stationName:json.metadata?.name || station };
         })
         .filter(Boolean);
       if(points.length) return points;
@@ -6791,42 +6971,112 @@ async function fetchNOAAMonthlySeaLevel(){
   throw new Error("NOAA monthly sea-level means unavailable. " + errors.join(" | "));
 }
 
+async function fetchSeaLevelFallback(){
+  if(GAUGE_TYPE !== "NOAA"){
+    try{
+      const daily = await fetchUSGSDailySeaLevel();
+      const monthly = validSeaLevelMonths({monthly:[], daily});
+      if(monthly.length) return {resolution:"daily", source:"USGS daily values", station:USGS_SITE, daily, monthly, updated:null};
+    }catch(e){}
+  }
+  const monthly = (await fetchNOAAMonthlySeaLevel()).slice()
+    .sort((a,b)=>a.month.localeCompare(b.month));
+  return {resolution:"monthly", source:"NOAA monthly means", stationName:`NOAA ${monthly[0].stationName}`, daily:[], monthly, updated:null};
+}
+
 async function fetchDailySeaLevel(){
-  if(GAUGE_TYPE === "NOAA") return fetchNOAAMonthlySeaLevel();
-  try{
-    const daily = await fetchUSGSDailySeaLevel();
-    if(daily.length) return daily;
-  }catch(e){}
-  return fetchNOAAMonthlySeaLevel();
+  // Preserve the existing array contract for callers outside trend rendering.
+  const result = await fetchSeaLevelFallback();
+  return result.resolution === "monthly" ? result.monthly : result.daily;
+}
+
+function applySeaLevelSnapshot(normalized, source, monthly){
+  if(!monthly.length) throw new Error("No monthly sea level values available");
+  const baseline = seaLevelBaseline(monthly);
+  const relative = monthly.map(row=>({ month:row.month, relFt:row.ft - baseline.ft, ft:row.ft }));
+  // The official trend's intercept was fitted to adjusted observations in the
+  // original datum. Reject incomplete seasonal models instead of mixing series.
+  const model = normalized.regression;
+  const hasCycle = model && Array.from({length:12}, (_,i)=>String(i+1).padStart(2,"0"))
+    .every(key=>Number.isFinite(model.seasonalAdjustmentsFt?.[key]));
+  const regression = hasCycle
+    ? { ...model, intercept:model.intercept - baseline.ft }
+    : seaLevelRegression(relative);
+  const station = normalized.stationName || (normalized.station && String(normalized.station) !== String(USGS_SITE)
+    ? `NOAA ${normalized.station}` : "");
+  const official = regression?.officialTrend;
+  const trendPeriod = official?.startYear && official?.endYear ? ` (${official.startYear}–${official.endYear})` : "";
+  const description = official ? `Trend rate from NOAA ${official.stationName || official.station}${trendPeriod}.` : station;
+  seaLevelMeta.textContent = description;
+  const signature = JSON.stringify([monthly.map(row=>[row.month,row.ft,row.days]),regression,source,station]);
+  if(SEA_LEVEL_STATE?.signature === signature) return;
+  SEA_LEVEL_STATE = { monthly, baseline, relative, regression, source, signature, description,
+    providerFallback:!!normalized.resolution };
+  renderSeaLevelChart();
+  if(DOY_ANNUAL_FORECAST_ENABLED) renderDOYCumPanel();
+}
+
+async function supplementSeaLevelMonths(monthly, onPending){
+  const now = new Date();
+  const { y, m } = getESTParts(now);
+  const lastCompleteDay = new Date(Date.UTC(y,m-1,0)).toISOString().slice(0,10);
+  const latest = monthly.at(-1).month;
+  if(latest >= lastCompleteDay.slice(0,7)) return monthly;
+  const nextMonth = new Date(Date.UTC(Number(latest.slice(0,4)),Number(latest.slice(5,7)),1));
+  const startDate = nextMonth.toISOString().slice(0,10);
+  if(!SEA_LEVEL_BACKFILL || SEA_LEVEL_BACKFILL.endDate !== lastCompleteDay || SEA_LEVEL_BACKFILL.startDate > startDate ||
+      now.getTime() >= SEA_LEVEL_BACKFILL.retryAt){
+    const previousMonths = SEA_LEVEL_BACKFILL?.monthly || [];
+    onPending?.();
+    try{
+      const daily = await fetchUSGSDailySeaLevel(startDate,lastCompleteDay);
+      SEA_LEVEL_BACKFILL = { startDate, endDate:lastCompleteDay, retryAt:now.getTime()+86400000,
+        monthly:filterSeaLevelMonthlyQuality(computeMonthlySeaLevel(daily)) };
+    }catch(error){
+      console.warn("Recent USGS daily means unavailable:", error);
+      SEA_LEVEL_BACKFILL = { startDate, endDate:lastCompleteDay, retryAt:now.getTime()+3600000, monthly:previousMonths };
+    }
+  }
+  return monthly.concat(SEA_LEVEL_BACKFILL.monthly.filter(row=>row.month > latest));
 }
 
 async function updateSeaLevelTrends(){
   if(!seaLevelMeta) return;
-  try{
-    let source = "";
-    let normalized = null;
+  if(SEA_LEVEL_REFRESH_IN_FLIGHT) return SEA_LEVEL_REFRESH_IN_FLIGHT;
+  SEA_LEVEL_REFRESH_IN_FLIGHT = (async ()=>{
+    let normalized, source, monthly;
     try{
-      const fetched = await fetchSeaLevelJson();
-      normalized = normalizeSeaLevelJson(fetched.json);
-      source = fetched.url;
-    }catch(cacheErr){
-      const daily = await fetchDailySeaLevel();
-      normalized = { daily, monthly:[], updated:null };
-      source = "USGS daily values";
+      ({normalized, url:source, monthly} = await fetchSeaLevelJson());
+    }catch(cacheError){
+      if(SEA_LEVEL_STATE && !SEA_LEVEL_STATE.providerFallback) throw cacheError;
+      const now = Date.now();
+      if(now < SEA_LEVEL_PROVIDER_RETRY_AT){
+        if(SEA_LEVEL_STATE) return;
+        throw cacheError;
+      }
+      // An absent static cache should not trigger full provider-history downloads every five minutes.
+      SEA_LEVEL_PROVIDER_RETRY_AT = now + 3600000;
+      normalized = await fetchSeaLevelFallback();
+      source = normalized.source;
+      monthly = validSeaLevelMonths(normalized);
     }
-
-    const monthlyRaw = normalized.monthly.length ? normalized.monthly : computeMonthlySeaLevel(normalized.daily);
-    const monthly = filterSeaLevelMonthlyQuality(monthlyRaw);
-    const relative = relativeSeaLevelSeries(monthly);
-    if(!relative || !relative.length) throw new Error("No monthly sea level values available");
-    const regression = normalized.regression || seaLevelRegression(relative);
-    SEA_LEVEL_STATE = { monthly, relative, regression, source };
-    seaLevelMeta.textContent = "";
-    renderSeaLevelChart();
-    if(DOY_ANNUAL_FORECAST_ENABLED) renderDOYCumPanel();
-  }catch(e){
-    console.warn("Sea level trends failed:", e);
-    seaLevelMeta.textContent = "Sea level data unavailable. Add data/sealevel.json or run the monthly sea-level cache.";
+    if(GAUGE_TYPE !== "NOAA" && monthly.length && String(normalized.station) === String(USGS_SITE) && normalized.datum === "NAVD88"){
+      // Render valid local history while waiting for newer months from USGS.
+      monthly = await supplementSeaLevelMonths(monthly, ()=>{
+        if(!SEA_LEVEL_STATE) applySeaLevelSnapshot(normalized, source, monthly);
+      });
+    }
+    applySeaLevelSnapshot(normalized, source, monthly);
+  })().catch(error=>{
+    console.warn("Sea level trends failed:", error);
+    seaLevelMeta.textContent = SEA_LEVEL_STATE
+      ? `${SEA_LEVEL_STATE.description} Refresh unavailable.`.trim()
+      : "Sea level data unavailable.";
+  });
+  try{
+    await SEA_LEVEL_REFRESH_IN_FLIGHT;
+  }finally{
+    SEA_LEVEL_REFRESH_IN_FLIGHT = null;
   }
 }
 
@@ -7486,22 +7736,28 @@ function renderDOYYearTable(years, curYear, selected){
     return;
   }
 
+  const focusedYear = doyYearTable.contains(document.activeElement)
+    ? document.activeElement.closest("[data-doy-year]")?.dataset.doyYear : null;
   doyYearTable.innerHTML = selectable.map(year=>{
     const y = Number(year);
     const isCurrent = y === curYear;
     const visible = selectedSet.has(y);
     const total = formatFloodStat(doyYearTotalForControl(y, curYear)) || "0";
-    const totalLabel = `${total} ${total === "1" ? "flood" : "floods"}`;
+    const totalLabel = `${total} flooding high ${total === "1" ? "tide" : "tides"}`;
     const color = isPast ? "rgba(251,191,36,.98)" : (isCurrent ? "rgba(239,68,68,1)" : doyYearColor(y, minYear, maxYear, .84));
     const actionLabel = isPast ? `Select ${y} forecast` : `${visible ? "Hide" : "Show"} ${y}`;
     return `
-      <button class="doyYearCell${visible ? "" : " isOff"}" type="button" data-doy-year="${y}" aria-pressed="${visible ? "true" : "false"}" title="${actionLabel}; ${totalLabel}">
+      <button class="doyYearCell${visible ? "" : " isOff"}" type="button" data-doy-year="${y}" aria-pressed="${visible ? "true" : "false"}" title="${totalLabel}" aria-label="${actionLabel}, ${totalLabel}">
         <span class="doyYearCheck" aria-hidden="true"></span>
         <span class="doyYearLabel"><span class="doyYearSwatchMini" style="--doy-year-color:${color}"></span>${y}</span>
-        <span class="doyYearValue">${totalLabel}</span>
+        <span class="doyYearValue">${total}</span>
       </button>
     `;
   }).join("");
+  if(focusedYear != null && document.activeElement === document.body){
+    Array.from(doyYearTable.querySelectorAll("[data-doy-year]"))
+      .find(button => button.dataset.doyYear === focusedYear)?.focus({preventScroll:true});
+  }
 }
 
 function renderDOYVisibleSummary(years, curYear){
@@ -7849,6 +8105,7 @@ function emptyCurrentYTDSeries(){
 }
 
 function renderDOYCumPanel(){
+  if(!CHARTS_AVAILABLE) return;
   const meta   = document.getElementById("doyMeta");
   const canvas = document.getElementById("doyCumChart");
   if(!canvas) return;
@@ -8311,7 +8568,9 @@ function applyFilter(){
   const mode = sortModeEl.value;
 
   let rows = combinedHistoricRowsNavd().filter(r=>{
-    if(r.ft < minNavd || r.ft > maxNavd) return false;
+    if(!Number.isFinite(r.ft)
+      || (Number.isFinite(minNavd) && compareFeet(r.ft,minNavd) < 0)
+      || (Number.isFinite(maxNavd) && compareFeet(r.ft,maxNavd) > 0)) return false;
 
     const tMs = new Date(r.t).getTime();
     if(!Number.isFinite(tMs)) return false;
@@ -8560,10 +8819,13 @@ function ensureMonthAvgChart(){
   });
 
   // Average monthly floods is not zoomable.
+  globalThis.shorelyInstallChartLegend?.(monthAvgChart);
+  if(MONTH_VIEW !== "total") applyFloodStageView(monthAvgChart, MONTH_VIEW);
   monthAvgChart.canvas.style.touchAction = "auto";
 }
 
 function renderMonthAveragesChart(monthStats){
+  if(!CHARTS_AVAILABLE) return;
   ensureMonthAvgChart();
   monthAvgChart.data.labels = monthStats.map(r=>monthNameFromIndex(r.month));
   monthAvgChart.data.datasets[0].data = monthStats.map(r=>r.avgMinor);
@@ -8572,7 +8834,6 @@ function renderMonthAveragesChart(monthStats){
   monthAvgChart.$monthAvgTotals = monthStats.map(r=>r.avgTotal);
   monthAvgChart.update();
   // Average monthly floods keeps its full-month view.
-    applyMonthView();
 }
 
 function updateMonthAveragesFromHistory(){
@@ -8592,9 +8853,6 @@ function updateMonthAveragesFromHistory(){
 }
 
 async function updateLiveAndAnnualCounts(){
-  buildAnnualArrays();
-  renderAnnual();
-
   const recent = await fetchRecentObservedSeriesWithFallback();
   if(!recent.length) throw new Error("no recent water-level data returned");
 
@@ -8619,7 +8877,8 @@ async function updateLiveAndAnnualCounts(){
     dailyRangeDateEl.textContent = fmtNiceDate(todayStart);
   }
 
-  const today = recent.filter(p => sameLocalDayISO(p.t, new Date().toISOString()));
+  const midnight = Date.parse(todayStart);
+  const today = recent.filter(p => Date.parse(p.t) >= midnight);
   STATE.todayNavd = today;
 
   if(today.length && usingCachedHighTides){
@@ -8655,61 +8914,88 @@ async function updateLiveAndAnnualCounts(){
 
 
 
+
+function renderTimeseries(nowMs=Date.now()){
+  updateFloodOutlook48(nowMs);
+  updateTsChartFromState(nowMs);
+}
+
 async function updateTimeseriesObservations(){
   const end = new Date();
-  const start = new Date(end.getTime() - 24*3600*1000);
-
-  try{
-    const obs = await fetchObservedSeries({
-      startISO: start.toISOString(),
-      endISO: end.toISOString()
-    });
-    STATE.obs24Navd = obs || [];
+  const start = new Date(end.getTime() - 24 * 3600000);
+  try {
+    const readings = await recentGaugeReadings();
+    const obs = readings.filter(p => Date.parse(p.t) >= start.getTime());
+    if (!obs.length) throw new Error("No observations in the last 24 hours");
+    const previous = STATE.obs24Navd?.at(-1);
+    if (!STATE.obs24CachedHighs && previous && Date.parse(obs.at(-1).t) < Date.parse(previous.t)) {
+      throw new Error("Observation refresh returned an older 24-hour series");
+    }
+    STATE.obs24Navd = obs;
     STATE.obs24CachedHighs = false;
-  }catch(e){
-    console.warn("Observed water level failed:", e);
-    const cached = cachedHighTideFallbackSeries({
-      startISO: start.toISOString(),
-      endISO: end.toISOString()
-    });
-    STATE.obs24Navd = cached || [];
-    STATE.obs24CachedHighs = !!(cached && cached.isCachedHighTideFallback && cached.length);
+  } catch (error) {
+    console.warn("Observed water level failed:", error);
+    const retained = (STATE.obs24Navd || []).filter(p => Date.parse(p.t) >= start.getTime());
+    if (retained.length && !STATE.obs24CachedHighs) {
+      STATE.obs24Navd = retained;
+    } else {
+      const cached = cachedHighTideFallbackSeries({startISO:start.toISOString(), endISO:end.toISOString()});
+      STATE.obs24Navd = cached || [];
+      STATE.obs24CachedHighs = !!cached?.length;
+    }
   }
-
   updateTsChartFromState();
 }
 
-async function updateTimeseriesForecast(){
+function showDashboardForecastProvider(provider) {
+  STATE.waterForecastProvider = provider;
+  const label = document.getElementById("forecastProvider");
+  if (label) label.textContent = provider || "Forecast unavailable";
+}
 
-  try{
-    const { points, issuedTime, provider } = await fetchSharedStationForecast();
-    document.getElementById("forecastProvider").textContent = provider;
-    STATE.pred72MllwRaw = points || [];
-    STATE.pred72Mllw = points || [];
+function clearWaterForecast() {
+  STATE.pred72Mllw = [];
+  STATE.petssIssuedTime = null;
+  STATE.petssUnavailableReason = "Waiting for a current forecast";
+  showDashboardForecastProvider(null);
+}
 
-    STATE.petssIssuedTime = issuedTime;
-    STATE.petssError = null;
-  }catch(e){
-    console.warn("Forecast failed:", e);
-    STATE.pred72Mllw = [];
-    STATE.pred72MllwRaw = [];
-
-    STATE.petssError = e?.message || "Forecast unavailable";
-    STATE.petssIssuedTime = null;
-    document.getElementById("forecastProvider").textContent = "Forecast unavailable";
+// Retain only the current validated run in memory. Never roll back to an older issue.
+let forecastExpiryTimer;
+async function updateForecastTimeseries(){
+  let forecast;
+  try {
+    forecast = await fetchSharedStationForecast();
+  } catch (error) {
+    console.warn("Forecast failed:", error);
   }
-
-  updateTsChartFromState();
-  updateFloodOutlook48();
+  const now = Date.now();
+  const issued = Date.parse(STATE.petssIssuedTime);
+  const end = Date.parse(STATE.pred72Mllw?.at(-1)?.t);
+  const retainedIsCurrent = STATE.waterForecastProvider === V41_FORECAST_PROVIDER &&
+    issued <= now && now - issued <= 24 * FORECAST_HOUR_MS && end >= now + 72 * FORECAST_HOUR_MS;
+  if (forecast?.provider === V41_FORECAST_PROVIDER && (!retainedIsCurrent || Date.parse(forecast.issuedTime) >= issued)) {
+    showDashboardForecastProvider(forecast.provider);
+    STATE.pred72Mllw = forecast.points;
+    STATE.petssIssuedTime = forecast.issuedTime;
+    STATE.petssUnavailableReason = null;
+    const expiry = Math.min(Date.parse(forecast.issuedTime) + 24 * FORECAST_HOUR_MS,
+                            Date.parse(forecast.points.at(-1).t) - 72 * FORECAST_HOUR_MS);
+    clearTimeout(forecastExpiryTimer);
+    forecastExpiryTimer = setTimeout(() => {
+      clearWaterForecast();
+      renderTimeseries();
+    }, expiry - now + 1);
+  } else if (!retainedIsCurrent) {
+    clearTimeout(forecastExpiryTimer);
+    clearWaterForecast();
+  }
+  renderTimeseries(now);
 }
 
 function updateTimeseries(){
-  return Promise.all([updateTimeseriesForecast(), updateTimeseriesObservations()]);
+  return Promise.all([updateForecastTimeseries(), updateTimeseriesObservations()]);
 }
-
-
-
-
 
 async function resolvePeaksJsonUrl(){
   const errs = [];
@@ -9257,23 +9543,13 @@ const SEA_LEVEL_PROJECTIONS_JSON_FILE = "sea_level_projections.json";
 const FUTURE_FLOOD_COUNTS_JSON_FILE = "future_flood_counts.json";
 const SEA_LEVEL_JSON_PATH_CANDIDATES = [
   `data/${SEA_LEVEL_JSON_FILE}`,
-  `./data/${SEA_LEVEL_JSON_FILE}`,
   `../data/${SEA_LEVEL_JSON_FILE}`,
   `/data/${SEA_LEVEL_JSON_FILE}`
-];
-const PETSS_JSON_CANDIDATES = [
-  "data/petss_forecast.json",
-  "./data/petss_forecast.json",
-  "/data/petss_forecast.json",
-  `data/petss_forecast_${COOPS_STATION}_mllw.json`,
-  `./data/petss_forecast_${COOPS_STATION}_mllw.json`,
-  `/data/petss_forecast_${COOPS_STATION}_mllw.json`
 ];
 const PEAKS_JSON_FILE = "peaks_navd88.json";
 const FLOODMAPPER_V2_PIPELINE = {"releaseVersion":"20260920-nj-universal-v2","primaryUsgsGaugeId":"01411390","noaaStationId":"8557380","noaaBiasCorrectionFt":0.146,"crestUsgsStationId":"01411382","sourcePrecedence":["primary-usgs-continuous","bias-corrected-noaa-historical-fill","official-usgs-storm-tide-crest-override"]};
 const PEAKS_JSON_PATH_CANDIDATES = [
   `data/${PEAKS_JSON_FILE}`,
-  `./data/${PEAKS_JSON_FILE}`,
   `../data/${PEAKS_JSON_FILE}`,
   `/data/${PEAKS_JSON_FILE}`
 ];
@@ -9283,9 +9559,49 @@ function openAllAccordionsOnLoad(){
   document.querySelectorAll("details.acc").forEach(d => { d.open = true; });
 }
 
+let historyReady = false;
+const pendingRefreshes = new Set();
+function runDashboardRefresh(task){
+  if(pendingRefreshes.has(task)) return;
+  pendingRefreshes.add(task);
+  Promise.resolve().then(task).then(()=>{
+    if(task === initJSONBackedHistory){
+      historyReady = true;
+      if(!STATE.lastNavd) runDashboardRefresh(updateLiveAndAnnualCounts);
+      if(!STATE.obs24Navd?.length) runDashboardRefresh(updateTimeseriesObservations);
+    }
+  }).catch(error => {
+    console.warn("Dashboard refresh failed:", task.name, error);
+    if(task === updateLiveAndAnnualCounts && !STATE.lastNavd){
+      stageTextEl.textContent = "LIVE DATA UNAVAILABLE";
+      lastPill.textContent = "Last updated: —";
+      curFtEl.textContent = "—";
+      curMetaEl.textContent = "Updated: —";
+    }
+    if(task === initJSONBackedHistory){
+      if(histMeta) histMeta.textContent = "Tide history unavailable";
+      if(monthAvgMeta) monthAvgMeta.textContent = "Monthly averages unavailable";
+      if($("doyMeta")) $("doyMeta").textContent = "Tide history unavailable";
+    }
+  }).finally(()=>pendingRefreshes.delete(task));
+}
+
+function refreshDashboard(){
+  runDashboardRefresh(updateAlerts);
+  runDashboardRefresh(updateLiveAndAnnualCounts);
+  runDashboardRefresh(updateTimeseriesObservations);
+  runDashboardRefresh(updateForecastTimeseries);
+  runDashboardRefresh(updateSeaLevelTrends);
+  if(!historyReady) runDashboardRefresh(initJSONBackedHistory);
+}
+
 async function boot(){
   openAllAccordionsOnLoad();
   renderGaugeStaticText();
+  if(!CHARTS_AVAILABLE){
+    document.documentElement.classList.add("chartsUnavailable");
+    $("chartStatus").hidden = false;
+  }
 
   if(datumSelect){
     datumSelect.innerHTML = DATUMS.map(d => `<option value="${d}">${d}</option>`).join("");
@@ -9301,59 +9617,9 @@ async function boot(){
   hookSeaLevelControls();
   hookForecastToggles();
   hookDOYControls();
-
-
-    
   hookGaugeMapAccordion();
-
-  
-  const mapAcc = document.getElementById("mapAcc");
-  if(mapAcc && mapAcc.open){
-    ensureGaugeMap();
-  }
-
-
-  
-
-
-const alertTask = updateAlerts().catch(e => console.warn("Alerts init failed:", e));
-const forecastTask = updateTimeseriesForecast().catch(e => console.warn("Forecast init failed:", e));
-
-
- 
-const hist = await Promise.allSettled([
-  initJSONBackedHistory()
-]);
-
-const seaLevelTask = updateSeaLevelTrends().catch(e => console.warn("Sea level init failed:", e));
-
-if (hist[0].status === "rejected") {
-  console.error("History init failed:", hist[0].reason);
-  if (histMeta)      histMeta.textContent = "History load failed. Check /data/peaks_navd88.json.";
-  if (monthAvgMeta)  monthAvgMeta.textContent = "History load failed (monthly averages unavailable).";
+  refreshDashboard();
 }
-
-  
-  const live = await Promise.allSettled([ updateLiveAndAnnualCounts() ]);
-  if(live[0].status === "rejected"){
-    console.error("Live init failed:", live[0].reason);
-    stageTextEl.textContent="LIVE DATA UNAVAILABLE";
-    lastPill.textContent="Last updated: —";
-    curFtEl.textContent="—";
-    curMetaEl.textContent="Updated: —";
-  }
-
-  
-  const timeseriesTask = updateTimeseriesObservations().catch(e => console.warn("Timeseries init failed:", e));
-  void forecastTask;
-  void alertTask;
-  void seaLevelTask;
-  void timeseriesTask;
-}
-
-
-
-
 
 const applyBtn = $("applyBtn");
 if(applyBtn) applyBtn.addEventListener("click", applyFilter);
@@ -9405,15 +9671,15 @@ function setDatum(newDatum){
   maxElevEl.value = (newMax === null) ? "" : newMax.toFixed(2);
 
   
-refreshDOYFromHistory();
-
-  
+  if(DOY_CACHE){
+    const meta = $("doyMeta");
+    const years = DOY_CACHE.years;
+    const stageLabel = DOY_CACHE.stageLabel = doyStageLabel();
+    if(meta && years.length) meta.textContent = years[0] + "–" + years.at(-1) + " · " + stageLabel;
+  }
   updateUnitsAndBadges();
   applyFilter();
-  updateMonthAveragesFromHistory();
-  renderAnnual();
 
-  
 if(STATE.lastNavd){
   curFtEl.textContent = toDisplayFtFromNavd(STATE.lastNavd.ft).toFixed(2);
   renderLiveReadingStatus();
@@ -9449,18 +9715,7 @@ boot().catch(err=>{
 });
 
 
-setInterval(async ()=>{
-  try{
-    await Promise.allSettled([
-      updateAlerts(),
-      updateLiveAndAnnualCounts(),
-      updateTimeseries(),
-      updateSeaLevelTrends()
-    ]);
-  }catch(e){
-    console.error(e);
-  }
-}, 5*60*1000);
+setInterval(refreshDashboard, 5*60*1000);
 
     
 
@@ -9473,10 +9728,10 @@ setInterval(async ()=>{
 
   const helpItems = [
     ["Live conditions", "Live conditions", "This shows the latest water level, today's high and low, and whether the next few days could reach flood levels."],
-    ["Observations", "Observations and forecast", "The solid line is measured water. The forecast line shows what water levels may do over the next few days."],
+    ["Observations", "Observations and forecast", "The solid line shows observations and the dashed line shows the forecast. Green shading spans the 10th to 90th percentiles."],
     ["Flooding throughout the year", "Flooding throughout the year", "Each line counts floods as the year goes on. The year grid lists each annual total and controls which years are visible."],
     ["Flooding over the years", "Flooding over the years", "This compares yearly flood counts so you can see whether flooding is becoming more common."],
-    ["Sea Level Trends", "Sea level trends", "Monthly mean sea level is the measured history. Historical trend is the fitted past pattern, while Current Trend and the other scenarios extend possible future sea level."],
+    ["Sea Level Trends", "Sea level trends", "Seasonal adjustment removes the usual rise and fall of sea level each year. Turn on Forecast to see projections."],
     ["Average number of flood days per month", "Average floods by month", "This shows which months usually have more coastal flooding in the historic record."],
     ["Historic flooding filter", "Historic flooding filter", "Choose a water-height and date range to look up past flood events."],
     ["NJ tide gauge map", "NJ tide gauge map", "This marks the tide gauge used for this dashboard, so the chart data has a place on the map."]
@@ -9554,8 +9809,9 @@ setInterval(async ()=>{
     const to = document.getElementById("toDate");
     if(!from || !to) return;
     const now = new Date();
-    const yyyy = String(now.getFullYear());
-    const today = now.toISOString().slice(0, 10);
+    const {y,m,d} = getESTParts(now);
+    const yyyy = String(y);
+    const today = [yyyy,String(m).padStart(2,"0"),String(d).padStart(2,"0")].join("-");
     let changed = false;
     if(!from.value){
       from.value = yyyy + "-01-01";
@@ -9641,7 +9897,7 @@ setInterval(async ()=>{
         byLabel.set(text, {...item, text, dataset});
       }
     }
-    const wanted = ["Monthly mean sea level", "Current Trend", "Historical trend", "Low", "Intermediate", "High"];
+    const wanted = ["Seasonally adjusted sea level", "Monthly sea level", "Current Trend", "Historical trend", "Low", "Intermediate", "High"];
     const ordered = wanted.map(label => byLabel.get(label)).filter(Boolean);
     for(const item of byLabel.values()){
       if(!wanted.includes(item.text)) ordered.push(item);
@@ -9722,6 +9978,7 @@ setInterval(async ()=>{
     const clicker = typeof legendOptions.onClick === "function" ? legendOptions.onClick : defaultClick;
     if(typeof clicker === "function"){
       clicker.call(legendOptions, {type:"click", native:null}, item, {chart});
+      syncFloodStageView(chart);
     }
     requestAnimationFrame(() => renderHtmlLegend(chart));
   }
@@ -9747,6 +10004,9 @@ setInterval(async ()=>{
         wrap.insertAdjacentElement("afterend", legend);
       }
     }
+    // Inspect focus when the queued redraw runs, respecting any newer input.
+    const focusedKey = legend.contains(document.activeElement)
+      ? document.activeElement.closest("button")?.dataset.shorelyLegendKey : null;
     legend.innerHTML = "";
 
     for(const item of chartLegendItems(chart)){
@@ -9758,6 +10018,7 @@ setInterval(async ()=>{
       const button = document.createElement("button");
       button.type = "button";
       button.className = "shorelyLegendItem" + (visible ? "" : " isOff");
+      button.dataset.shorelyLegendKey = String(item.text);
       button.setAttribute("aria-pressed", visible ? "true" : "false");
       button.title = (visible ? "Hide " : "Show ") + item.text;
 
@@ -9767,6 +10028,7 @@ setInterval(async ()=>{
 
       const swatch = document.createElement("span");
       swatch.className = "shorelyLegendSwatch " + swatchClass;
+      if(item.dataset?._forecastRange) swatch.classList.add("hasForecastBand");
       swatch.style.setProperty("--shorely-legend-color", color);
       if(swatch.classList.contains("isBox")) swatch.style.background = color;
 
@@ -9781,12 +10043,16 @@ setInterval(async ()=>{
       });
       legend.appendChild(button);
     }
+    if(focusedKey != null && document.activeElement === document.body){
+      Array.from(legend.querySelectorAll("button"))
+        .find(button => button.dataset.shorelyLegendKey === focusedKey)?.focus({preventScroll:true});
+    }
   }
 
   function installHtmlLegend(chart){
     const legendOptions = chart?.options?.plugins?.legend;
     if(!legendOptions) return;
-    const needsRedraw = legendOptions.display !== false || !chart.$shorelyLegendInstalled;
+    const needsRedraw = legendOptions.display !== false;
     legendOptions.display = false;
     if(!chart.$shorelyLegendUpdatePatched){
       const originalUpdate = chart.update.bind(chart);
@@ -9800,7 +10066,6 @@ setInterval(async ()=>{
       };
       chart.$shorelyLegendUpdatePatched = true;
     }
-    chart.$shorelyLegendInstalled = true;
     if(needsRedraw){
       try{
         chart.update("none");
@@ -9830,12 +10095,6 @@ setInterval(async ()=>{
     prefillMobileHistoricDates();
     removeMonthlyZoomHint();
     polishChartLegends();
-    [120, 450, 1000, 2200].forEach(ms => setTimeout(() => {
-      installHelp();
-      prefillMobileHistoricDates();
-      removeMonthlyZoomHint();
-      polishChartLegends();
-    }, ms));
   }
 
   if(document.readyState === "loading"){
@@ -9879,7 +10138,7 @@ setInterval(async ()=>{
     {
       title:()=>"Follow observations and predictions",
       needle:"Observations (",
-      body:()=>`<p>The solid line is measured by ${observationAgency()} at ${stationName()}. Turn <strong>Forecast</strong> on for the forecast shown in this panel, and hover or tap for exact times and levels.</p>`
+      body:()=>`<p>The solid line shows readings from ${observationAgency()} at ${stationName()}. The dashed line shows the forecast mean. Green shading spans the 10th to 90th percentiles. Hover or tap for times and levels.</p>`
     },
     {
       title:()=>"See when flooding happens within a year",
