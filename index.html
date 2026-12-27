@@ -4342,20 +4342,29 @@ const DASHBOARD_V41_STATION = {"agency": "USGS", "gauge": "01411390", "key": "85
 const SHARED_V41_URL = "https://hondrospj.github.io/statewide-service/data/v41_forecasts_mllw.json";
 
 // The standard feed is already weighted. The IFS control also participates in EPS.
-// Older releases specify the source and physical path count without family metadata.
+// Require the issue time, member counts and equal weight for all four products.
 function isEuropeanV41(feed, station) {
   const families = ["ifs", "eps", "aifs", "aifs_ens"];
   const counts = [1, 50, 1, 51];
-  const matches = (obj, test) => obj == null || (Object.keys(obj).length === 4 &&
-    families.every((key, index) => test(obj[key], index)));
-  return feed?.source === "ShorelySafe v41" && feed.variant == null &&
-    (feed.replay == null || feed.replay === false) && station?.physical_paths === 103 &&
-    (feed.physical_paths == null || feed.physical_paths === 103) &&
-    station.issued_crest_hold == null && station.model_time_utc === feed.model_time_utc &&
-    [feed.family_weights, feed.v41_family_weights, station.family_weights].every(
-      weights => matches(weights, value => value === 0.25)) &&
-    matches(feed.family_paths, (value, i) => value === counts[i]) &&
-    matches(feed.family_issues_utc, stamp => Date.parse(stamp) === Date.parse(feed.model_time_utc));
+  const exact = (obj, test) => obj != null && typeof obj === "object" &&
+    !Array.isArray(obj) && Object.keys(obj).length === families.length &&
+    families.every((key, i) => Object.hasOwn(obj, key) && test(obj[key], i));
+  const complete = feed?.physical_paths === 103 && feed.eps_control === "ifs:00" &&
+    feed.family_weights != null && feed.family_paths != null && feed.family_issues_utc != null;
+  if (!complete) return false;
+  if (feed?.source !== "ShorelySafe v41" || station?.physical_paths !== 103 ||
+      station.model_time_utc !== feed.model_time_utc) return false;
+  // A station can repeat the release metadata, but it cannot override any part of it.
+  return [feed, station].every(record =>
+    record.variant == null && record.issued_crest_hold == null && record.geps_cycle_policy == null &&
+    (record.replay == null || record.replay === false) &&
+    [record.weather_paths, record.weatherPaths].every(n => n == null || n === 103) &&
+    (record.eps_control == null || record.eps_control === "ifs:00") &&
+    [record.family_weights, record.v41_family_weights].every(weights =>
+      weights === undefined || exact(weights, value => value === 0.25)) &&
+    (record.family_paths === undefined || exact(record.family_paths, (n, i) => n === counts[i])) &&
+    (record.family_issues_utc === undefined || exact(record.family_issues_utc, value =>
+      typeof value === "string" && Date.parse(value) === Date.parse(feed.model_time_utc))));
 }
 
 function parseSharedV41(feed, now=Date.now()) {

@@ -26,6 +26,10 @@ export function checkForecastInput(source, check) {
       const feed = {
         schema_version:1, source:'ShorelySafe v41', model_version:'v41', forecast_statistic:'ensemble_mean',
         datum:'MLLW', units:'ft', model_time_utc:t(0), generated_utc:t(0),
+        physical_paths:103, eps_control:"ifs:00",
+        family_weights:{ifs:.25, eps:.25, aifs:.25, aifs_ens:.25},
+        family_paths:{ifs:1, eps:50, aifs:1, aifs_ens:51},
+        family_issues_utc:{ifs:t(0), eps:t(0), aifs:t(0), aifs_ens:t(0)},
         stations:{[spec.key]:{
           station_id:spec.key, gauge_id:spec.gauge, gauge_agency:spec.agency, navd88_to_mllw_ft:spec.feedMllwOffset,
           physical_paths:103, datum:'MLLW', forecast_hours:hours, model_time_utc:t(0), through_utc:t(hours), points
@@ -64,6 +68,9 @@ export function checkForecastInput(source, check) {
       f=>{f.family_paths={ifs:1,eps:51,aifs:1,aifs_ens:50};},
       f=>{f.family_issues_utc={ifs:t(0),eps:t(0),aifs:t(-6),aifs_ens:t(0)};},
       f=>{delete f.generated_utc;}, f=>{f.generated_utc=t(-1);}, f=>{f.generated_utc=t(2);},
+      f=>{delete f.family_weights;}, f=>{delete f.family_paths;}, f=>{delete f.family_issues_utc;},
+      (_,station)=>{station.variant="geps20";}, (_,station)=>{station.replay=true;},
+      (_,station)=>{station.v41_family_weights={geps:1};},
       (_,station)=>{station.issued_crest_hold=true;}
     ])assert.throws(()=>read(undefined,undefined,alter),/station, datum, or issue/);
   });
