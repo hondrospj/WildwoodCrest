@@ -397379,6 +397379,17 @@
       "historySource": "USGS 01411390 primary continuous record",
       "source": "primary-usgs-continuous",
       "localDate": "2026-12-28"
+    },
+    {
+      "t": "2026-12-29T05:24:00.000Z",
+      "ft": 2.82,
+      "type": "Below",
+      "crest": "2026-12-29T05:32:00.000Z",
+      "kind": "CrestHigh",
+      "historyAgency": "USGS",
+      "historySource": "USGS 01411390 primary continuous record",
+      "source": "primary-usgs-continuous",
+      "localDate": "2026-12-29"
     }
   ],
   "site": "01411390",
@@ -397391,5 +397402,5 @@
     "moderateLow": 4.43,
     "majorLow": 5.43
   },
-  "lastProcessedISO": "2026-12-29T00:54:00.000Z"
+  "lastProcessedISO": "2026-12-29T06:48:00.000Z"
 }
