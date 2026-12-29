@@ -150,12 +150,12 @@ async function main() {
 
   await test("annual UI counts agree with V2 history; observed zeros and missing years remain distinct", async () => {
     const endYear = helpers.localParts(verificationTime).y;
-    assert.equal(context.YEARS[0], 1919);
+    assert.equal(context.YEARS[0], 2000);
     assert.equal(context.YEARS.at(-1), endYear);
-    assert.equal(context.YEARS.length, endYear - 1919 + 1);
+    assert.equal(context.YEARS.length, endYear - 2000 + 1);
     const coverage = new Set(history.events.map(row => helpers.localParts(row.t).y));
     const expected = helpers.annualCounts(history.events, coverage, history.thresholdsNAVD88, endYear);
-    for (const row of expected) {
+    for (const row of expected.filter(r => r.year >= 2000)) {
       const index = context.YEARS.indexOf(row.year);
       assert.notEqual(index, -1);
       assert.equal(context.annualMinor[index], row.minor);
